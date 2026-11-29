@@ -87,10 +87,16 @@ def _describe(device):
     return f"{device['serial']}{model}{state}"
 
 
-def choose_device(devices, wanted=None):
-    """Pick the device to drive. Never guesses between several."""
+def choose_device(devices, wanted=None, nicknames=None):
+    """Pick the device to drive. Never guesses between several. `nicknames` is {nickname: serial}; a nickname means
+    that device alone, connected or not."""
     names = ", ".join(map(_describe, devices)) or "(none)"
-    if wanted:
+    if wanted and wanted in (nicknames or {}):
+        serial = nicknames[wanted]
+        hits = [d for d in devices if d["serial"] == serial]
+        if not hits:
+            raise CtlError(f"'{wanted}' ({serial}) is not connected. Connected: {names}")
+    elif wanted:
         w = wanted.lower()
         hits = [d for d in devices if d["serial"] == wanted] or [
             d for d in devices if d["serial"].lower().startswith(w) or (d["model"] or "").lower().startswith(w)
@@ -103,7 +109,7 @@ def choose_device(devices, wanted=None):
         if not devices:
             raise CtlError("No device connected. Connect a phone with USB debugging on, or start an emulator.")
         if len(devices) > 1:
-            raise CtlError(f"Several devices; choose one with --device <serial|model> (or $ANDROID_SESSION_CTL_DEVICE): {names}")
+            raise CtlError(f"Several devices; choose one with --device <nickname|serial|model> (or $ANDROID_SESSION_CTL_DEVICE): {names}")
         hits = devices
     device = hits[0]
     if device["state"] != "device":
@@ -130,8 +136,8 @@ class Device:
         return self.adb(["exec-out", command_line], **options)
 
 
-def connect(wanted=None, env=None):
+def connect(wanted=None, env=None, nicknames=None):
     env = os.environ if env is None else env
     adb = find_adb(env)
     wanted = wanted or env.get("ANDROID_SESSION_CTL_DEVICE") or env.get("ANDROID_SERIAL")
-    return Device(adb, choose_device(list_devices(adb), wanted)["serial"])
+    return Device(adb, choose_device(list_devices(adb), wanted, nicknames)["serial"])

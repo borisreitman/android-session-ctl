@@ -180,6 +180,7 @@ def client(case, stopped=False, fail=(), **options):
     helper = Helper(
         state, cache_dir=temp(case, "cache"), config_dir=temp(case, "config"), send=send, start_timeout=0, warn=warnings.append
     )
+    helper.devices.register(state.serial, state.serial)
     if stopped:
         helper.save(stopped=True)
     return helper, state, asked, warnings
@@ -241,7 +242,9 @@ class Client(unittest.TestCase):
             state = FakePhone(running=True)
             state.serial = serial
             state.forwards = list(forwards)
-            return Helper(state, cache_dir=temp(self, "cache"), config_dir=shared), state
+            helper = Helper(state, cache_dir=temp(self, "cache"), config_dir=shared)
+            helper.devices.register(serial, serial)
+            return helper, state
 
         # One at a time, so each port is free when the other phone comes.
         self.assertEqual(phone("A")[0].forward(), PORT)
@@ -250,14 +253,14 @@ class Client(unittest.TestCase):
         self.assertEqual(b.forward(), PORT + 1)
         self.assertEqual(state.forwards, [f"B tcp:{PORT + 1} localabstract:android-session-ctl-helper"])
         self.assertEqual(phone("A")[0].forward(), PORT)
-        self.assertEqual(b.ports(), {"A": PORT, "B": PORT + 1})
+        self.assertEqual(b.devices.load(), {"A": {"serial": "A", "port": PORT}, "B": {"serial": "B", "port": PORT + 1}})
 
         # A new phone passes over a port something else holds; one that has a port is not moved off it.
         held = f"X tcp:{PORT + 2} localabstract:other"
         self.assertEqual(phone("C", [held])[0].forward(), PORT + 3)
         with self.assertRaisesRegex(CtlError, "this phone's port"):
             phone("A", [f"X tcp:{PORT} localabstract:other"])[0].forward()
-        self.assertEqual(b.ports()["A"], PORT)
+        self.assertEqual(b.devices.load()["A"]["port"], PORT)
 
     def test_a_forward_a_phone_already_has_becomes_its_port(self):
         helper, state, _, _ = client(self)
@@ -271,14 +274,31 @@ class Client(unittest.TestCase):
         state.forwards.append("OTHER tcp:9000 localabstract:android-session-ctl-helper")
         with self.assertRaisesRegex(CtlError, "already forwards"):
             helper.use_port(9000)
-        with helper.changing_ports() as ports:
-            ports["AWAY"] = 9002
-        with self.assertRaisesRegex(CtlError, "kept for the phone AWAY"):
+        with helper.devices.changing() as devices:
+            devices["away"] = {"serial": "AWAY", "port": 9002}
+        with self.assertRaisesRegex(CtlError, "kept for the device away"):
             helper.use_port(9002)
         self.assertEqual(helper.port(), PORT)
         helper.use_port(9001)
         self.assertEqual(helper.port(), 9001)
         self.assertNotIn(f"TEST tcp:{PORT} localabstract:android-session-ctl-helper", state.forwards)
+
+    def test_a_port_is_added_to_a_device_that_was_named_by_hand(self):
+        helper, _, _, _ = client(self)
+        helper.devices.file.write_text('{"mine": {"serial": "TEST", "note": "desk"}}')
+        self.assertIsNone(helper.port())
+        self.assertEqual(helper.forward(), PORT)
+        self.assertEqual(helper.devices.load(), {"mine": {"serial": "TEST", "note": "desk", "port": PORT}})
+        helper.use_port(9001)
+        self.assertEqual(helper.devices.load()["mine"], {"serial": "TEST", "note": "desk", "port": 9001})
+
+    def test_a_phone_that_is_not_registered_gets_no_port(self):
+        helper, state, _, _ = client(self)
+        helper.devices.file.write_text("{}")
+        for action in (helper.forward, lambda: helper.use_port(9001), helper.require):
+            with self.assertRaisesRegex(CtlError, "TEST is not registered"):
+                action()
+        self.assertEqual((state.forwards, helper.devices.load()), ([], {}))
 
     def test_through_the_real_exchange(self):
         state = FakePhone(running=True)
@@ -289,8 +309,8 @@ class Client(unittest.TestCase):
         )
         self.addCleanup(stand_in.close)
         state.forwards.append(f"TEST tcp:{stand_in.port} localabstract:android-session-ctl-helper")
-        with helper.changing_ports() as ports:
-            ports["TEST"] = stand_in.port
+        with helper.devices.changing() as devices:
+            devices["TEST"] = {"serial": "TEST", "port": stand_in.port}
         helper.save(helperKey=stand_in.helper_key)
         self.assertEqual(helper.dump()["seq"], 2)
         self.assertEqual([r["op"] for r in stand_in.requests], ["ping", "dump"])

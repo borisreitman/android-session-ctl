@@ -11,6 +11,7 @@ from unittest import mock
 
 from android_session_ctl.adb import CtlError
 from android_session_ctl.cli import main
+from android_session_ctl.devices import Devices
 from android_session_ctl.recording import Recording, has_index, session_id
 
 from .test_core import XML, FakeDevice, FakeHelper, temp
@@ -79,12 +80,12 @@ class Lifecycle(unittest.TestCase):
         self.folder = temp(self, "videos")
 
     def start(self, **options):
-        return self.recording.start(**{"session": "s1", "directory": self.folder, **options})
+        return self.recording.start(**{"nickname": "desk phone", "session": "s1", "directory": self.folder, **options})
 
     def test_start_then_stop_leaves_a_video_and_a_history_named_alike(self):
         started = self.start()
         video, commands = Path(started["video"]), Path(started["commands"])
-        self.assertRegex(video.name, r"^s1-TEST-\d{8}-\d{6}\.mp4$")
+        self.assertRegex(video.name, r"^s1-desk_phone-\d{8}-\d{6}\.mp4$")
         self.assertEqual(commands.name, video.name.replace(".mp4", ".commands.jsonl"))
         self.assertTrue(self.recording.status()["recording"])
         with self.assertRaisesRegex(CtlError, r"already open on TEST \(session s1\)"):
@@ -97,6 +98,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.phone.files, {}, "nothing is left on the phone")
         first, last = history(commands)
         self.assertEqual((first["event"], first["device"], first["video"]), ("start", "TEST", video.name))
+        self.assertEqual(first["nickname"], "desk phone")
         self.assertEqual((last["event"], last["videoSaved"]), ("stop", True))
         self.assertEqual(self.recording.status(), {"recording": False})
         with self.assertRaisesRegex(CtlError, "No recording"):
@@ -181,6 +183,7 @@ class Plugin:
             patched.start()
             self.addCleanup(patched.stop)
         self.folder = temp(self, "videos")
+        Devices().register("test", "TEST")
 
     def helper(self, device):
         helper = FakeHelper(device)
@@ -203,6 +206,7 @@ class Plugin:
         code, output = self.command("record", "stop")
         self.assertEqual(code, 0, output)
         result = json.loads(output)
+        self.assertRegex(Path(result["saved"]).name, r"^s1-test-\d{8}-\d{6}\.mp4$", "named by nickname, not serial")
         self.assertEqual(result["count"], len(commands))
         return history(result["commands"])[1:-1], Path(result["commands"]).read_text(encoding="utf-8")
 

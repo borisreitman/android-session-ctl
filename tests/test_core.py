@@ -12,6 +12,7 @@ from unittest import mock
 from android_session_ctl.adb import CtlError, choose_device, parse_devices, quote, run
 from android_session_ctl.asc import AppSession
 from android_session_ctl.cli import main, parse_global, parse_options
+from android_session_ctl.devices import Devices
 from android_session_ctl.driver import Driver, check_package, input_text_chunks, key_code, parse_keyboard, parse_prefs
 from android_session_ctl.fragments import parse_activities, summarize
 from android_session_ctl.plugins import Plugins, add_plugin_dir, set_plugin_package
@@ -313,6 +314,41 @@ class Parsers(unittest.TestCase):
         with self.assertRaisesRegex(CtlError, "Accept the USB debugging prompt"):
             choose_device(parse_devices("X unauthorized usb:1"))
 
+    def test_a_nickname_means_one_device_connected_or_not(self):
+        listed = parse_devices("List of devices attached\nABC123 device model:SM_A136W\nXYZ789 device model:sdk\n")
+        names = {"sm": "XYZ789", "away": "GONE1"}
+        # Before the model that starts the same way.
+        self.assertEqual(choose_device(listed, "sm", names)["serial"], "XYZ789")
+        self.assertEqual(choose_device(listed, "abc", names)["serial"], "ABC123")
+        with self.assertRaisesRegex(CtlError, r"'away' \(GONE1\) is not connected"):
+            choose_device(listed[:1], "away", names)
+
+    def test_the_devices_file(self):
+        directory = Path(temp(self, "config"))
+        devices = Devices(directory)
+        self.assertEqual(devices.load(), {})
+        for text, why in (
+            ("[]", "must hold an object"),
+            ('{"a": {"port": 1}}', "needs \"serial\""),
+            ('{"a": {"serial": "X", "port": "8767"}}', "must be a number"),
+            ('{"a": {"serial": "X"}, "b": {"serial": "X"}}', "same serial"),
+            ('{"a": {"serial": "X", "port": 9}, "b": {"serial": "Y", "port": 9}}', "same port"),
+            ('{"a": {"serial": "X"}, "X": {"serial": "Y"}}', "is the serial of"),
+            ("{", "Cannot read"),
+        ):
+            devices.file.write_text(text)
+            with self.assertRaisesRegex(CtlError, why):
+                devices.load()
+
+    def test_the_ports_an_earlier_version_kept_are_taken_over(self):
+        directory = Path(temp(self, "config"))
+        old = directory / "helper-ports.json"
+        old.write_text('{"R1": 8767, "R2": 8768}')
+        devices = Devices(directory)
+        self.assertEqual(devices.load(), {"R1": {"serial": "R1", "port": 8767}, "R2": {"serial": "R2", "port": 8768}})
+        self.assertFalse(old.exists())
+        self.assertTrue(directory.joinpath("helper-ports.json.old").exists())
+
     def test_typing_keys_quoting(self):
         self.assertEqual(input_text_chunks("hi there"), ["hi%sthere"])
         self.assertEqual(input_text_chunks("a%sb"), ["a%", "sb"])
@@ -480,6 +516,80 @@ class Plugin:
             set_plugin_package("demo", "not a package", self.env)
         with self.assertRaisesRegex(CtlError, "Not a package name"):
             Plugins(env=self.env, app="x; reboot")
+
+
+class Registration(unittest.TestCase):
+    def setUp(self):
+        self.config = temp(self, "config")
+        self.listed = [{"serial": "R1", "state": "device", "model": "M", "product": None}]
+        forwards = []
+
+        def adb(device, args, **options):
+            if args[1] == "--list":
+                return "\n".join(forwards)
+            if args[1] == "--no-rebind":
+                forwards.append(f"{device.serial} {args[2]} {args[3]}")
+            if args[1] == "--remove":
+                forwards[:] = [f for f in forwards if f" {args[2]} " not in f]
+            return ""
+
+        for patched in (
+            mock.patch.dict(os.environ, {"ANDROID_SESSION_CTL_CONFIG_DIR": self.config, "ANDROID_SESSION_CTL_DEVICE": ""}),
+            mock.patch("android_session_ctl.cli.list_devices", lambda: self.listed),
+            mock.patch("android_session_ctl.adb.list_devices", lambda adb: self.listed),
+            mock.patch("android_session_ctl.adb.Device.adb", adb),
+        ):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def command(self, *args):
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with contextlib.redirect_stdout(output):
+            code = main(list(args))
+        output.seek(0)
+        return code, json.loads(output.read())
+
+    def test_a_device_cannot_be_used_until_it_is_registered(self):
+        for args in (["status"], ["helper", "install"], ["record", "status"], ["press", "wake"]):
+            code, answer = self.command(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("R1 is not registered. Run `android-session-ctl register-device <nickname> R1`", answer["error"])
+        self.assertEqual(Devices(self.config).load(), {})
+        self.assertIsNone(self.command("devices")[1][0]["nickname"])
+
+        code, answer = self.command("register-device", "mine")
+        self.assertEqual(answer, {"registered": "mine", "serial": "R1", "port": 8767, "connected": True})
+        self.assertEqual(self.command("devices")[1][0]["nickname"], "mine")
+        self.assertEqual(self.command("-d", "mine", "record", "status"), (0, {"recording": False}))
+
+    def test_registering_again_renames_or_changes_the_port(self):
+        self.command("register-device", "mine")
+        answer = self.command("register-device", "desk", "R1", "--port", "9000")[1]
+        self.assertEqual((answer["renamedFrom"], answer["port"]), ("mine", 9000))
+        self.assertEqual(Devices(self.config).load(), {"desk": {"serial": "R1", "port": 9000}})
+
+        away = self.command("register-device", "away", "R2")[1]
+        self.assertEqual(away, {"registered": "away", "serial": "R2", "connected": False})
+        for args, why in (
+            (["desk", "R3"], "already the device R1"),
+            (["other", "R3", "--port", "9000"], "kept for the device desk"),
+            (["bad name", "R3"], "A nickname is"),
+            (["x", "R3", "--port", "80"], "--port takes"),
+            ([], "usage"),
+        ):
+            self.assertIn(why, self.command("register-device", *args)[1]["error"])
+        self.assertEqual(list(Devices(self.config).load()), ["desk", "away"])
+
+        self.assertEqual(
+            self.command("registered-devices")[1],
+            [
+                {"nickname": "desk", "serial": "R1", "port": 9000, "connected": True, "state": "device", "model": "M"},
+                {"nickname": "away", "serial": "R2", "connected": False},
+            ],
+        )
+
+        self.listed = []
+        self.assertIn("only when one device is connected", self.command("register-device", "x")[1]["error"])
 
 
 class CommandLine(unittest.TestCase):

@@ -22,6 +22,10 @@ SESSION_VARIABLE = "ANDROID_SESSION_CTL_SESSION"
 HIDDEN = "(redacted)"
 
 
+def _for_filename(word):
+    return re.sub(r"[^\w.-]", "_", word, flags=re.A)
+
+
 def session_id(chosen=None, env=None):
     """The ID given, else the one the environment names, else a new one."""
     env = os.environ if env is None else env
@@ -70,8 +74,8 @@ class Recording:
     def __init__(self, device, cache_dir=None):
         self.device = device
         self.cache_dir = Path(cache_dir) if cache_dir else cache_directory()
-        self.name = re.sub(r"[^\w.-]", "_", device.serial, flags=re.A)
-        self.state_file = self.cache_dir / f"recording-{self.name}.json"
+        # By serial, so that renaming a device does not lose its recording.
+        self.state_file = self.cache_dir / f"recording-{_for_filename(device.serial)}.json"
 
     def load(self):
         try:
@@ -84,12 +88,12 @@ class Recording:
         # By its command line, since the process id may be another program's by now.
         return remote in self.device.shell(f"tr '\\0' ' ' </proc/{int(pid)}/cmdline 2>/dev/null || true")
 
-    def start(self, session=None, directory=None, time_limit=MAX_SECONDS):
+    def start(self, nickname, session=None, directory=None, time_limit=MAX_SECONDS):
         if not (isinstance(time_limit, int) and 1 <= time_limit <= MAX_SECONDS):
             raise CtlError(f"--time-limit takes whole seconds, from 1 to {MAX_SECONDS}")
         session = session_id(session)
         began = time.time()
-        stem = f"{session}-{self.name}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(began))}"
+        stem = f"{session}-{_for_filename(nickname)}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(began))}"
         folder = Path(directory or ".").absolute()
         video, history = folder / f"{stem}.mp4", folder / f"{stem}.commands.jsonl"
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -123,7 +127,8 @@ class Recording:
                 "started": began, "timeLimit": time_limit,
             }  # fmt: skip
             _append(history, {
-                "event": "start", "session": session, "device": self.device.serial, "time": _timestamp(began),
+                "event": "start", "session": session, "device": self.device.serial, "nickname": nickname,
+                "time": _timestamp(began),
                 "video": video.name, "timeLimit": time_limit,
             })  # fmt: skip
             write_private(self.state_file, json.dumps(state))

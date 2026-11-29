@@ -48,7 +48,7 @@ It knows nothing about any app. Screens, state and guards stay in the plugins.
 
 - Required: no command drives a phone without it, and there is no fallback to `uiautomator`. `helper install` once for
   each phone; after `helper stop`, commands fail until `helper start`.
-- Each phone keeps a port of its own on the computer, from 8767 on, in `helper-ports.json`.
+- Each phone keeps a port of its own on the computer, from 8767 on, in `devices.json`.
 - Exits after 10 idle minutes (`start --idle`). The next command, or one that loses it half way, starts it again.
 - A tap or text entry that was sent but not answered is not repeated.
 - One that does not answer is killed, and the next request starts another.

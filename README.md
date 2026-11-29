@@ -36,10 +36,11 @@ plugin offers "greet Ada" or "open settings".
 
    The command runs from `.venv` without activating it. Without the copy in `~/bin`, use
    `.venv/bin/android-session-ctl`. After moving the repository, make `.venv` again.
-4. Put the [resident helper](#resident-helper) on the phone, and check:
+4. [Register](#devices) the phone, put the [resident helper](#resident-helper) on it, and check:
 
    ```bash
    android-session-ctl devices
+   android-session-ctl register-device s22 R5CTA01114F    # once: your nickname, the serial `devices` shows
    android-session-ctl helper install     # once for each phone
    android-session-ctl status
    ```
@@ -47,8 +48,60 @@ plugin offers "greet Ada" or "open settings".
 **Use a test phone.** An authorized computer can control the phone, see its screen and read the private data of debug
 builds. Turn USB debugging off when you are done.
 
-With several devices connected, name one with `-d <serial|model>`, `$ANDROID_SESSION_CTL_DEVICE` or `$ANDROID_SERIAL`.
-The tool never guesses between them.
+With several devices connected, name one with `-d <nickname|serial|model>`, `$ANDROID_SESSION_CTL_DEVICE` or
+`$ANDROID_SERIAL`. The tool never guesses between them.
+
+## Devices
+
+**A device has to be registered before it can be used.** Registering gives it a nickname and its properties, much like
+a host in `~/.ssh/config`. They are kept in `~/.config/android-session-ctl/devices.json`:
+
+```json
+{
+  "s22": {
+    "serial": "R5CTA01114F",
+    "port": 8767
+  },
+  "a13": {
+    "serial": "R5CTB1SXKRP",
+    "port": 8768
+  }
+}
+```
+
+```bash
+android-session-ctl register-device s22 R5CTA01114F
+android-session-ctl -d s22 status
+android-session-ctl devices                 # connected devices; "nickname": null is not registered
+android-session-ctl registered-devices      # registered devices, connected or not
+```
+
+`register-device <nickname> [<serial>] [--port <number>]`
+
+| | |
+|---|---|
+| Serial left out | the one device connected; refused if there are several, or none |
+| Port | filled in at once if the device is connected, else at its first use. `--port` chooses it |
+| Registered already | the same command renames it, or changes its port; its other properties stay |
+| Refused | a nickname or port that is another device's |
+| Not connected | it can still be registered, with its serial; the answer says `"connected": false` |
+
+Every other command that connects to a device fails for one that is not registered, `helper install` included.
+`devices`, `registered-devices`, `help`, the `plugin-...` commands and a plugin's `help` need no registration.
+
+| Property | Meaning |
+|---|---|
+| `serial` | required: the serial number `adb devices` shows |
+| `port` | the [port](#ports) on this computer that leads to the device's helper |
+
+- **By hand.** The file can be edited instead: an entry needs only its `serial`.
+- **A nickname comes first.** It is matched exactly, before serial numbers and models, and means that device alone: if
+  it is not connected, the command fails.
+- **Rules.** A serial and a port each belong to one device, and a nickname cannot be another device's serial. A file
+  that breaks them, or is not valid JSON, stops every command that needs a device. Other properties are left as they are.
+- A device connected over Wi-Fi shows another serial number, so it is another entry.
+- The file moves with `$ANDROID_SESSION_CTL_CONFIG_DIR`. An older `helper-ports.json` there is converted on first use
+  and renamed to `helper-ports.json.old`; its devices are registered under their serial numbers, until renamed.
 
 ## Looking and acting
 
@@ -65,7 +118,8 @@ android-session-ctl screenshot shot.png
 
 | Command | What it does |
 |---|---|
-| `devices` | connected devices |
+| `devices`, `registered-devices` | connected devices; [registered](#devices) ones |
+| `register-device <nickname> [<serial>]` | define a device, which every other command needs |
 | `status` | model, Android version, screen, lock, focused app, keyboard |
 | `screen [package]` | activity and live fragments (quick, no screen dump) |
 | `snapshot [--text]` | elements on screen, with refs |
@@ -116,9 +170,12 @@ android-session-ctl record stop
 Each phone has its own pair of files, linked by their name, which begins with the session ID:
 
 ```
-recordings/<session id>-<serial>-<YYYYmmdd-HHMMSS>.mp4               the video, there after `stop`
-recordings/<session id>-<serial>-<YYYYmmdd-HHMMSS>.commands.jsonl    that phone's commands, written as they finish
+recordings/<session id>-<nickname>-<YYYYmmdd-HHMMSS>.mp4               the video, there after `stop`
+recordings/<session id>-<nickname>-<YYYYmmdd-HHMMSS>.commands.jsonl    that phone's commands, written as they finish
 ```
+
+`<nickname>` is the device's, from [`devices.json`](#devices), as it was at `start`; characters other than letters,
+digits, `.`, `_` and `-` become `_`.
 
 **The session ID** links a recording to the work it shows. It is the first of: `--session <id>`,
 `$ANDROID_SESSION_CTL_SESSION`, or eight new random characters. Give several phones the same ID to group their
@@ -128,7 +185,7 @@ recordings.
 line for each command, and a `stop` line.
 
 ```json
-{"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "R5CTB1SXKRP", "click", "greet_button"], "exit": 0, "seconds": 0.9}
+{"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "a13", "click", "greet_button"], "exit": 0, "seconds": 0.9}
 ```
 
 `at` is when the command began, in seconds from the start of the recording, by this computer's clock: roughly where to
@@ -244,7 +301,8 @@ CLI --adb forward (the phone's port)--> helper, already connected --> dump, tap,
 ```
 
 **It is required.** Every command that drives a phone first makes sure the helper answers, and fails if it cannot. Only
-`devices`, `help`, `helper ...`, the `plugin-...` commands and a plugin's `help` work without it. There is no fallback to
+`devices`, `register-device`, `registered-devices`, `help`, `helper ...`, the `plugin-...` commands, a plugin's `help`
+and `record stop` or `status` work without it. There is no fallback to
 `uiautomator dump`.
 
 ```bash
@@ -299,19 +357,11 @@ The phone's side has no port. On every phone the helper listens on a local socke
 127.0.0.1:8768  --adb-->  phone R5CTB1SXKRP, socket android-session-ctl-helper
 ```
 
-**A phone is always mapped to the same port.** The mapping is kept by serial number, for all phones together, in
-`~/.config/android-session-ctl/helper-ports.json`:
-
-```json
-{
-  "R5CTA01114F": 8767,
-  "R5CTB1SXKRP": 8768
-}
-```
+**A phone is always mapped to the same port.** It is the `port` of the phone's entry in [`devices.json`](#devices).
 
 | When | What happens |
 |---|---|
-| A phone's first command | it gets the lowest free port from **8767** that is no other phone's. If `adb` already forwards a port to its helper, it keeps that one |
+| Registration, or else a phone's first command | it gets the lowest free port from **8767** that is no other phone's. If `adb` already forwards a port to its helper, it keeps that one |
 | Later commands | the same port, whichever other phones are connected, and in whatever order they are used. A forward that is gone, after a reconnect say, is made again |
 | A phone is not connected | its port stays reserved for it |
 | Something else holds a phone's port | commands for that phone fail and say what holds it. The phone is not moved |
@@ -319,10 +369,7 @@ The phone's side has no port. On every phone the helper listens on a local socke
 | `helper stop` | the forward is removed; the mapping stays |
 
 - `helper status` shows a phone's `port`, and `adb forward --list` what is forwarded now.
-- To free the port of a phone you no longer use, delete its line from the file, keeping the rest valid JSON.
-- The mapping goes by the serial number `adb` shows, so a phone connected over Wi-Fi, which shows another, gets another
-  port.
-- It moves with `$ANDROID_SESSION_CTL_CONFIG_DIR`. Two such folders keep two separate mappings.
+- To free the port of a phone you no longer use, delete its entry from the file, keeping the rest valid JSON.
 
 ### Starting and stopping
 
@@ -415,7 +462,7 @@ What an ordinary app on the phone could do, as tried with a test app on the A13:
 | `ANDROID_SESSION_CTL_DEVICE`, `ANDROID_SERIAL` | which device |
 | `ANDROID_SESSION_CTL_PLUGINS` | plugin folders, separated like `PATH` |
 | `ANDROID_SESSION_CTL_SESSION` | the session ID in a [recording](#recording)'s file names |
-| `ANDROID_SESSION_CTL_CONFIG_DIR` | default `~/.config/android-session-ctl`: plugin path, application ids, the helper key, each phone's port |
+| `ANDROID_SESSION_CTL_CONFIG_DIR` | default `~/.config/android-session-ctl`: plugin path, application ids, the helper key, [devices](#devices) |
 | `ANDROID_SESSION_CTL_CACHE_DIR` | default `~/.cache/android-session-ctl`: snapshot refs, helper builds and state |
 | `ANDROID_SESSION_CTL_DEBUG` | print stack traces |
 | `ADB`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` | where `adb` and the SDK are |

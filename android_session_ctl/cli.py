@@ -10,7 +10,8 @@ import sys
 import time
 import traceback
 
-from .adb import CtlError, connect, list_devices
+from .adb import CtlError, Device, connect, find_adb, list_devices
+from .devices import Devices
 from .driver import Driver
 from .helper import Helper
 from .plugins import Plugins, add_plugin_dir, load_config, remove_plugin_dir, set_plugin_package
@@ -19,7 +20,11 @@ from .ui import Element, describe_element
 
 USAGE = """Drive an app on a connected Android phone or emulator, from the shell.
 
-  android-session-ctl devices
+  android-session-ctl devices                     connected devices, with their nicknames
+  android-session-ctl register-device <nickname> [<serial>] [--port <number>]
+        required once for each device, before any command can use it. Without a serial: the one device
+        connected. For a device registered already, this renames it, or changes its port.
+  android-session-ctl registered-devices          every device registered, and whether it is connected
   android-session-ctl status                      model, Android version, screen, lock, focused app
   android-session-ctl screen [package]            activity and live fragments (quick)
   android-session-ctl snapshot [--text]           elements on screen with refs e1, e2, ... (about 2 s)
@@ -40,7 +45,7 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
   android-session-ctl record start [--session <id>] [--dir <folder>] [--time-limit <seconds>]
   android-session-ctl record stop | status
         a video of one phone's screen, and a JSON Lines file of the commands run on that phone meanwhile.
-        Both are named <session id>-<serial>-<time>, in the folder given or this one. The ID is --session,
+        Both are named <session id>-<nickname>-<time>, in the folder given or this one. The ID is --session,
         else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s.
   android-session-ctl logs [--tag T]... [--grep S|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]
   android-session-ctl logs mark                   the device time, to pass to --since later
@@ -59,12 +64,16 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
   android-session-ctl plugin-package <name> [<application id> | --reset]
         show or save which build of its app a plugin drives (a developer's own id, say)
 
+Devices are defined like ssh hosts, in ~/.config/android-session-ctl/devices.json:
+  {"s22": {"serial": "R5CTA01114F", "port": 8767}}
+A device that is not there is refused; add it with register-device.
+
 <target>  a ref from the last snapshot (e4), or a resource id, or the exact text or content
           description. id:<id> and text:<text> say which. Several matches are refused.
 
 Options, anywhere before a "--":
-  -d, --device <serial|model>   which device, when several are connected
-                                (also $ANDROID_SESSION_CTL_DEVICE, $ANDROID_SERIAL)
+  -d, --device <name>           which device, when several are connected: its nickname, serial or
+                                model (also $ANDROID_SESSION_CTL_DEVICE, $ANDROID_SERIAL)
   --plugin-dir <dir>            look for plugins here first (repeatable;
                                 also $ANDROID_SESSION_CTL_PLUGINS)
   --app <application id>        run a plugin against this build of its app, this once
@@ -162,6 +171,55 @@ def _first(args):
     return args[0] if args else None
 
 
+def register_device(args):
+    usage = "register-device <nickname> [<serial>] [--port <number>]"
+    options, positional = parse_options(args, {"--port": "value"}, "register-device")
+    if len(positional) not in (1, 2):
+        raise CtlError(f"usage: {usage}")
+    listed = list_devices()
+    if len(positional) == 2:
+        serial = positional[1]
+    elif len(listed) == 1:
+        serial = listed[0]["serial"]
+    else:
+        found = ", ".join(d["serial"] for d in listed) or "(none)"
+        raise CtlError(f"usage: {usage}. The serial can be left out only when one device is connected. Connected: {found}")
+    connected = any(d["serial"] == serial and d["state"] == "device" for d in listed)
+    helper = Helper(Device(find_adb(), serial)) if connected else None
+    port = _number(options.get("port"), "port")
+    nickname = positional[0]
+    before, device = Devices().register(nickname, serial, port=port, claim=helper.claim if helper else None)
+    warning = None
+    if helper:
+        try:
+            if port is None:
+                device = {**device, "port": helper.forward()}
+            else:
+                helper.unforward(keep=port)
+        except CtlError as err:  # registered all the same
+            warning = str(err)
+    return {
+        "registered": nickname,
+        **device,
+        "connected": connected,
+        **({"renamedFrom": before} if before and before != nickname else {}),
+        **({"warning": warning} if warning else {}),
+    }
+
+
+def registered_devices():
+    """Every device defined, connected or not."""
+    connected = {d["serial"]: d for d in list_devices()}
+    rows = []
+    for name, device in Devices().load().items():
+        found = connected.get(device["serial"])
+        now = {"connected": bool(found) and found["state"] == "device"}
+        if found:
+            now.update(state=found["state"], model=found["model"])
+        rows.append({"nickname": name, **device, **now})
+    return rows
+
+
 def _run(argv, journal):
     options_for_all, rest = parse_global(argv)
     command = _first(rest)
@@ -177,7 +235,17 @@ def _run(argv, journal):
 
     # Commands that need no device.
     if command == "devices":
-        return out(list_devices())
+        listed = list_devices()
+        names = {serial: name for name, serial in Devices().nicknames().items()}
+        return out([{"nickname": names.get(d["serial"]), **d} for d in listed])
+    if command == "register-device":
+        if options_for_all["device"]:
+            raise CtlError("register-device takes the serial as an argument, not --device")
+        return out(register_device(args))
+    if command == "registered-devices":
+        if args:
+            raise CtlError("usage: registered-devices")
+        return out(registered_devices())
     if command == "plugin-list":
         return out({"path": plugins.dirs, "plugins": plugins.found()})
     if command == "plugin-package":
@@ -207,7 +275,9 @@ def _run(argv, journal):
         return out(plugins.invoke(namespace, ["help"], None))
 
     def connected():
-        device = connect(wanted=options_for_all["device"])
+        registry = Devices()
+        device = connect(wanted=options_for_all["device"], nicknames=registry.nicknames())
+        registry.require(device.serial)  # no device is used without its definition
         d = Driver(device, Helper(device), yes=options_for_all["yes"], guards_for=plugins.guards_for)
         if command != "record":
             journal.watch(d)
@@ -259,7 +329,8 @@ def _run(argv, journal):
         d.require_unlocked()
         chosen = {} if limit is None else {"time_limit": limit}
         recording = Recording(d.device, d.cache_dir)
-        return out(recording.start(session=options.get("session"), directory=options.get("dir"), **chosen))
+        nickname, _ = Devices().require(d.device.serial)
+        return out(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
     if command == "screen":
         return out(driver().screen(_first(args)))
     if command == "snapshot":
