@@ -257,6 +257,8 @@ android-session-ctl recording-annotation "Now, test filling an input field"
 [`sample-app/sample-scripts/demo.sh`](sample-app/sample-scripts/demo.sh) records the [sample app](#development) being
 driven by many commands, with an annotation before each part. Some commands are meant to be refused or to time out.
 
+**Sample video:** <https://youtu.be/zOH4CPKsk18>
+
 ```bash
 sample-app/sample-scripts/demo.sh <nickname> [<output folder>]
 ```
