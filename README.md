@@ -185,11 +185,16 @@ recordings.
 line for each command, and a `stop` line.
 
 ```json
-{"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "a13", "click", "greet_button"], "exit": 0, "seconds": 0.9}
+{"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "a13", "text"], "exit": 0, "seconds": 0.8, "output": ["Sample Home", "Ada", "GREET", "Hello, Ada!"]}
 ```
 
 `at` is when the command began, in seconds from the start of the recording, by this computer's clock: roughly where to
 look in the video. A failed command also has its `error`.
+
+`output` is what the command printed: the JSON value, or for `snapshot --text` and `logs --text` a list of lines. So
+**to keep what was on the screen, look at it** during the recording, with `text`, `snapshot`, `screen`, or a plugin
+method that reads it. Nothing is read from the screen unless a command asks, and a plugin command has only what its
+method returns.
 
 | | |
 |---|---|
@@ -202,9 +207,11 @@ look in the video. A failed command also has its `error`.
 
 **Redaction.** In the history, what `type` was given reads `(redacted)` unless the field was seen not to be a password
 field, so `type --focused` is always redacted. A plugin method's arguments are redacted if it fails, or types into a
-password field. An error that goes with redacted text is redacted too. Text given any other way is not covered, such as
-a PIN that a plugin enters by tapping digits. **The video shows whatever was on the screen**, including notifications
-and the keyboard. It has no sound, and protected screens are black.
+password field. The error and the output of a command with redacted text are redacted too. Text given any other way is
+not covered, such as a PIN that a plugin enters by tapping digits. **Outputs are otherwise kept as printed**: screen
+texts, log lines, whatever a plugin returns. Password fields read `(password)` in screen output, as always. **The video
+shows whatever was on the screen**, including notifications and the keyboard. It has no sound, and protected screens are
+black.
 
 ## Plugins
 

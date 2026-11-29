@@ -64,7 +64,8 @@ class Phone(FakeDevice):
 
 
 def history(file):
-    return [json.loads(line) for line in Path(file).read_text(encoding="utf-8").splitlines()]
+    # By newlines only, as JSON Lines are: an output may hold other characters that `splitlines` would split at.
+    return [json.loads(line) for line in Path(file).read_text(encoding="utf-8").split("\n") if line]
 
 
 def setUpModule():
@@ -169,6 +170,7 @@ class Plugin:
     def __init__(self, asc): self.asc = asc
     def help(self): pass
     def hello(self, name): return name
+    def look(self): return {"fields": self.asc.ui().matches({"id": "name"})}
     def broken(self, word): raise ValueError("cannot use " + word)
 """,
             encoding="utf-8",
@@ -217,6 +219,25 @@ class Plugin:
         self.assertIn("Not on screen", entries[1]["error"])
         self.assertGreaterEqual(entries[0]["at"], 0)
 
+    def test_what_a_command_printed_is_kept(self):
+        entries, _ = self.recorded(
+            ("text",),
+            ("snapshot", "--text"),
+            (*self.flags, "plugin.demo", "look"),  # returns elements
+            ("click", "nothing"),
+        )
+        texts, rows, plugin, failed = entries
+        self.assertIn("Row label", texts["output"])
+        self.assertTrue(all(row.startswith("e") for row in rows["output"]), rows)
+        self.assertEqual(plugin["output"]["fields"][0]["id"], "name")
+        self.assertNotIn("output", failed)
+        self.assertNotIn("1234", json.dumps(entries), "the password field's text")
+
+    def test_text_that_looks_like_a_history_line_is_not_counted_as_one(self):
+        self.phone.xml = XML.replace('text="OK"', 'text="&quot;event&quot;: &quot;command&quot;&#8232;x"')
+        entries, _ = self.recorded(("text",))
+        self.assertEqual(len(entries), 1)
+
     def test_what_may_be_secret_is_left_out(self):
         entries, text = self.recorded(
             ("type", "pin", "hunter1"),  # a password field
@@ -227,6 +248,7 @@ class Plugin:
         self.assertNotIn("hunter", text)
         self.assertEqual(entries[0]["argv"], ["type", "pin", "(redacted)"])
         self.assertEqual(entries[3]["error"], "(redacted)")
+        self.assertEqual(entries[2]["output"], "(redacted)", "`type --focused` prints what it typed")
 
     def test_what_is_seen_to_be_harmless_is_kept(self):
         # The field reads back as it was, so give the text it already holds.

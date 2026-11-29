@@ -44,7 +44,8 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
   android-session-ctl screenshot [path]
   android-session-ctl record start [--session <id>] [--dir <folder>] [--time-limit <seconds>]
   android-session-ctl record stop | status
-        a video of one phone's screen, and a JSON Lines file of the commands run on that phone meanwhile.
+        a video of one phone's screen, and a JSON Lines file of the commands run on that phone meanwhile,
+        each with what it printed (so `text` or `snapshot` records what was on the screen).
         Both are named <session id>-<nickname>-<time>, in the folder given or this one. The ID is --session,
         else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s.
   android-session-ctl logs [--tag T]... [--grep S|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]
@@ -98,6 +99,11 @@ def out(value):
 def lines(items):
     for line in items:
         print(line)
+
+
+def _as_printed(value):
+    """The value as its JSON holds it, elements and all."""
+    return json.loads(json.dumps(value, ensure_ascii=False, default=_encode))
 
 
 def parse_global(argv):
@@ -221,6 +227,15 @@ def registered_devices():
 
 
 def _run(argv, journal):
+    # What a command on a phone prints also goes to the journal.
+    def show(value):
+        journal.output = _as_printed(value)
+        out(value)
+
+    def show_lines(items):
+        journal.output = list(items)
+        lines(journal.output)
+
     options_for_all, rest = parse_global(argv)
     command = _first(rest)
     args = rest[1:]
@@ -291,10 +306,10 @@ def _run(argv, journal):
     if is_plugin:
         plugins.load(namespace)  # report a missing plugin before looking for a device
         journal.hide(args[1:], needs_success=True)
-        return out(plugins.invoke(namespace, args, driver()))
+        return show(plugins.invoke(namespace, args, driver()))
 
     if command == "status":
-        return out(driver().status())
+        return show(driver().status())
     if command == "helper":
         usage = "helper status | install [--port n] | upgrade [--force] | start [--idle <minutes>] [--port n] | stop"
         action = args[0] if args else "status"
@@ -311,7 +326,7 @@ def _run(argv, journal):
         }
         takes = {"install": ["port"], "upgrade": ["force"], "start": ["idle_minutes", "port"]}
         helper = connected().helper
-        return out(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
+        return show(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
     if command == "record":
         usage = "record start [--session <id>] [--dir <folder>] [--time-limit <seconds>] | stop | status"
         action = _first(args)
@@ -323,36 +338,36 @@ def _run(argv, journal):
             raise CtlError(f"usage: {usage}")
         if action != "start":  # a recording can be collected from a locked phone
             d = connected()
-            return out(getattr(Recording(d.device, d.cache_dir), action)())
+            return show(getattr(Recording(d.device, d.cache_dir), action)())
         limit = _number(options.get("time-limit"), "time-limit")
         d = driver()
         d.require_unlocked()
         chosen = {} if limit is None else {"time_limit": limit}
         recording = Recording(d.device, d.cache_dir)
         nickname, _ = Devices().require(d.device.serial)
-        return out(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
+        return show(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
     if command == "screen":
-        return out(driver().screen(_first(args)))
+        return show(driver().screen(_first(args)))
     if command == "snapshot":
         options, _ = parse_options(args, {"--text": "flag"}, command)
         ui = driver().snapshot()
         if not options.get("text"):
-            return out(ui.elements)
+            return show(ui.elements)
         rows = []
         for e in ui.elements:
             d = describe_element(e)
             label = json.dumps(e.text or e.desc, ensure_ascii=False)
             flags = ",".join(d.get("flags", []))
             rows.append(f"{d['ref']:<4} {e.id or '-':<28} {e.class_name:<18} {label} {flags}".rstrip())
-        return lines(rows)
+        return show_lines(rows)
     if command == "find":
         target = _required(" ".join(args), "find <target>")
-        return out(driver().snapshot().matches(target))
+        return show(driver().snapshot().matches(target))
     if command == "text":
-        return out(driver().ui().texts())
+        return show(driver().ui().texts())
     if command == "click":
         target = _required(" ".join(args), "click <target>")
-        return out(driver().click(target))
+        return show(driver().click(target))
     if command == "type":
         options, positional = parse_options(args, {"--append": "flag", "--submit": "flag", "--focused": "flag"}, command)
         target = None
@@ -361,19 +376,19 @@ def _run(argv, journal):
         if not positional:
             raise CtlError('type: no text given (pass "" to clear a field)')
         journal.hide(positional)
-        return out(driver().type(target, " ".join(positional), **options))
+        return show(driver().type(target, " ".join(positional), **options))
     if command == "press":
-        return out(driver().press(*args))
+        return show(driver().press(*args))
     if command == "hide-keyboard":
-        return out(driver().hide_keyboard())
+        return show(driver().hide_keyboard())
     if command == "tap":
         x, y = (args + [None, None])[:2]
-        return out(driver().tap(x, y))
+        return show(driver().tap(x, y))
     if command == "swipe":
-        return out(driver().swipe(*args[:5]))
+        return show(driver().swipe(*args[:5]))
     if command == "scroll":
         options, positional = parse_options(args, {"--in": "value"}, command)
-        return out(driver().scroll(positional[0] if positional else "down", target=options.get("in")))
+        return show(driver().scroll(positional[0] if positional else "down", target=options.get("in")))
     if command == "wait":
         spec = {
             "--text": "list", "--id": "list", "--fragment": "list", "--activity": "list",
@@ -384,12 +399,12 @@ def _run(argv, journal):
             raise CtlError(f"wait: unexpected argument '{positional[0]}' (use --text, --id, --fragment or --activity)")
         options["timeout"] = _number(options.get("timeout"), "timeout", 30)
         options["interval"] = _number(options.get("interval"), "interval", 300) / 1000
-        return out(driver().wait(**options))
+        return show(driver().wait(**options))
     if command == "screenshot":
-        return out(driver().screenshot(_first(args)))
+        return show(driver().screenshot(_first(args)))
     if command == "logs":
         if _first(args) == "mark":
-            return out({"mark": driver().log_mark()})
+            return show({"mark": driver().log_mark()})
         spec = {
             "--tag": "list", "--grep": "value", "--since": "value", "--package": "value",
             "--crash": "flag", "--limit": "value", "--text": "flag", "--wait": "value",
@@ -410,19 +425,19 @@ def _run(argv, journal):
             crash=options.get("crash", False),
             limit=limit,
         )
-        return lines(result["lines"]) if options.get("text") else out(result)
+        return show_lines(result["lines"]) if options.get("text") else show(result)
     if command == "app":
         package = _required(_first(args), "app <package>")
-        return out(driver().app_info(package))
+        return show(driver().app_info(package))
     if command in ("launch", "stop"):
         package = _required(_first(args), f"{command} <package>")
-        return out(getattr(driver(), command)(package))
+        return show(getattr(driver(), command)(package))
     if command == "restart":
         package = _required(_first(args), "restart <package>")
-        return out(driver().restart(package))
+        return show(driver().restart(package))
     if command == "install":
         apk = _required(_first(args), "install <apk>")
-        return out(driver().install(apk))
+        return show(driver().install(apk))
     raise CtlError(f"Unknown command: {command} (see: android-session-ctl help)")
 
 

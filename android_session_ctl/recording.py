@@ -207,14 +207,15 @@ class Recording:
         self.device.shell(f"rm -f {quote(remote)} {quote(remote + '.log')}")
         self.state_file.unlink(missing_ok=True)
         with open(state["history"], encoding="utf-8") as history:
-            return sum('"event": "command"' in line for line in history)
+            return sum(json.loads(line)["event"] == "command" for line in history)
 
 
 class Journal:
-    """What one command line did, for the history of a recording open on its phone.
+    """What one command line did and printed, for the history of a recording open on its phone.
 
     Text that may be a secret is left out: what `type` is given, unless the field is seen not to be a password field;
-    and a plugin method's arguments, if it fails or types into anything else.
+    and a plugin method's arguments, if it fails or types into anything else. The error and the output of such a command
+    are left out too, since they can repeat it.
     """
 
     def __init__(self, argv):
@@ -224,6 +225,7 @@ class Journal:
         self.recording = None
         self.private = []
         self.needs_success = False
+        self.output = None  # what the command printed: a JSON value, or a list of lines
 
     def hide(self, words, needs_success=False):
         """Words that go into the history only if the command proves them harmless. A command that must also succeed
@@ -259,8 +261,10 @@ class Journal:
             "exit": code,
             "seconds": round(time.time() - self.began, 1),
         }
+        # Either can repeat what was to be typed.
+        if self.output is not None:
+            entry["output"] = HIDDEN if private else self.output
         if error:
-            # An error can repeat what was to be typed.
             entry["error"] = HIDDEN if private else error
         try:
             _append(self.recording["history"], entry)
