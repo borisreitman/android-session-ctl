@@ -640,6 +640,32 @@ class CommandLine(unittest.TestCase):
         self.assertEqual([p["namespace"] for p in json.loads(output)["plugins"]], ["sample"])
 
 
+class SamplePlugin(unittest.TestCase):
+    def test_it_tells_the_screen_by_what_is_visible(self):
+        d, _ = make_driver(self)
+        asked = []
+        d.device.shell = lambda command, **o: asked.append(command) or ""
+        plugin = Plugins(flag_dirs=[str(SAMPLE)]).load("sample")(AppSession(d, "com.example.sessionctl"))
+
+        def showing(element_id, package="com.example.sessionctl"):
+            d.device.xml = (
+                f'<hierarchy><node resource-id="{package}:id/{element_id}" class="android.view.View" '
+                f'package="{package}" bounds="[0,0][10,10]" /></hierarchy>'
+            )
+            return plugin._where()
+
+        for element_id, screen in (
+            ("name_input", "home"),
+            ("settings_button", "home"),
+            ("greet_count_text", "settings"),
+            ("erase_button", "settings"),
+            ("something_else", "unknown"),
+        ):
+            self.assertEqual(showing(element_id), screen, element_id)
+        self.assertIsNone(showing("name_input", package="com.other.app"), "another app's field of the same name")
+        self.assertEqual([c for c in asked if "dumpsys activity" in c], [])
+
+
 # A phone whose focused window is `front`; the UI dump is always com.example.app's.
 def phone(case, front, focused_app=None, keyboard=False):
     d, sent = make_driver(case)

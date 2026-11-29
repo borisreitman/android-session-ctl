@@ -2,7 +2,9 @@
 #
 #   android-session-ctl --plugin-dir sample-app/automation plugin.sample status
 
-SCREENS = {"HomeFragment": "home", "SettingsFragment": "settings"}
+# Each screen, by elements only it has: one near its top and one near its bottom, so that one still shows if it is
+# scrolled.
+SCREENS = {"home": {"name_input", "settings_button"}, "settings": {"greet_count_text", "erase_button"}}
 
 
 class Plugin:
@@ -32,17 +34,16 @@ class Plugin:
 
     # ---- the logical view ----------------------------------------------------
 
-    # Which screen is up, from the live fragments. Quick: no UI dump.
+    # Which screen is up, from the elements the resident helper sees. None if the app is not in front.
     def _where(self):
-        s = self.asc.screen()
-        if not s["foreground"]:
+        ids = [e.id for e in self.asc.ui().all if e.package == self.asc.package]
+        if not ids:
             return None
-        known = next((name for name in s["screen"] if name in SCREENS), None)
-        return SCREENS[known] if known else f"unknown ({', '.join(s['screen'])})"
+        return next((name for name, markers in SCREENS.items() if markers.intersection(ids)), "unknown")
 
     def _known(self):
         at = self._where()
-        return at if at in SCREENS.values() else None
+        return at if at in SCREENS else None
 
     def status(self):
         info = self.asc.info()
@@ -79,7 +80,7 @@ class Plugin:
         at = self._where()
         if not at:
             self.asc.launch()
-        if at not in SCREENS.values():  # just launched, say, with no fragment resumed yet
+        if at not in SCREENS:  # just launched, say, with nothing drawn yet
             at = self.asc.wait_for(self._known, what="one of the app's screens", timeout=15)
         if at == destination:
             return {"screen": at}
@@ -88,7 +89,7 @@ class Plugin:
             self.asc.press("back")
         else:
             self.asc.click({"id": "settings_button"})
-        self.asc.wait(fragment="HomeFragment" if destination == "home" else "SettingsFragment", timeout=10)
+        self.asc.wait_for(lambda: self._where() == destination, what=f"the {destination} screen", timeout=10)
         return {"screen": destination}
 
     def greet(self, *words):
