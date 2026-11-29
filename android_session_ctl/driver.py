@@ -101,7 +101,7 @@ def guard_matches(rule, element):
         return False
     if rule.get("text") is not None:
         wanted = rule["text"].lower()
-        if element.text.lower() != wanted and element.desc.lower() != wanted:
+        if wanted not in (element.text.lower(), element.desc.lower()) and wanted != (element.hint.lower() or None):
             return False
     return True
 
@@ -244,7 +244,7 @@ class Driver:
         """The elements on screen. `quiet_ms` is how long without a UI event the helper waits for first."""
         self.require_unlocked()
         held = self.helper.dump(**({} if quiet_ms is None else {"quiet": quiet_ms}))
-        ui = Snapshot.from_xml(held["xml"])
+        ui = Snapshot.from_xml(held["xml"], held.get("hints", ()))
         ui.dump = held["id"]
         ui.seq = held["seq"]
         return ui

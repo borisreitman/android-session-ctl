@@ -34,6 +34,8 @@ class Element:
     password: bool
     # Length of what a password field shows, for clearing it. Never printed.
     raw_length: int = field(repr=False, default=0)
+    # The placeholder an empty field is showing. Its `text` is then empty.
+    hint: str = ""
     parent: "Element | None" = field(repr=False, default=None)
     ref: "str | None" = None
 
@@ -70,8 +72,10 @@ def _document(xml):
     return empty[0]
 
 
-def parse_dump(xml):
-    """Parse the XML into elements in document order. `parent` links give the tree."""
+def parse_dump(xml, hints=()):
+    """Parse the XML into elements in document order. `parent` links give the tree. `hints` names the nodes whose text
+    in the XML is a placeholder, each as [package, class, resource id, bounds]."""
+    showing_hint = {tuple(node) for node in hints}
     try:
         root = ET.fromstring(_CHAR_REFS.sub(_valid_refs, _NOT_XML.sub("�", _document(xml))))
     except ET.ParseError as err:
@@ -87,10 +91,13 @@ def parse_dump(xml):
             x1, y1, x2, y2 = ([int(n) for n in re.findall(r"-?\d+", a.get("bounds", ""))] + [0, 0, 0, 0])[:4]
             password = a.get("password") == "true"
             resource_id = a.get("resource-id", "")
+            text, hint = a.get("text", ""), ""
+            if tuple(a.get(name, "") for name in ("package", "class", "resource-id", "bounds")) in showing_hint:
+                text, hint = "", text  # nothing is in the field
             element = Element(
                 id=resource_id[resource_id.find("/") + 1 :],
                 resource_id=resource_id,
-                text=REDACTED if password and a.get("text") else a.get("text", ""),
+                text=REDACTED if password and text else text,
                 desc=a.get("content-desc", ""),
                 class_name=a.get("class", "").split(".")[-1],
                 package=a.get("package", ""),
@@ -104,7 +111,8 @@ def parse_dump(xml):
                 focused=a.get("focused") == "true",
                 scrollable=a.get("scrollable") == "true",
                 password=password,
-                raw_length=len(a.get("text", "")),
+                raw_length=len(text),
+                hint=hint,
                 parent=parent,
             )
             elements.append(element)
@@ -119,7 +127,7 @@ def _visible(e):
 
 
 def _interesting(e):
-    return _visible(e) and bool(e.id or e.text or e.desc or e.clickable or e.checkable or e.scrollable)
+    return _visible(e) and bool(e.id or e.text or e.desc or e.hint or e.clickable or e.checkable or e.scrollable)
 
 
 def _editable(e):
@@ -132,7 +140,8 @@ def is_ref(value):
 
 def describe_element(e):
     """The compact, printable form of an element."""
-    out = {key: value for key, value in (("ref", e.ref), ("id", e.id), ("text", e.text), ("desc", e.desc)) if value}
+    named = (("ref", e.ref), ("id", e.id), ("text", e.text), ("hint", e.hint), ("desc", e.desc))
+    out = {key: value for key, value in named if value}
     out["class"] = e.class_name
     flags = [f for f in ("clickable", "checkable", "checked", "selected", "focused", "scrollable") if getattr(e, f)]
     if not e.enabled:
@@ -159,6 +168,8 @@ def signature(element):
     """What makes a ref still point at the same thing. The printed form leaves empty fields out."""
     e = describe_element(element) if isinstance(element, Element) else element
     parts = [e.get("id") or "", e.get("class"), e.get("text") or "", e.get("desc") or "", list(e["bounds"])]
+    if e.get("hint"):
+        parts.append(e["hint"])
     return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -188,12 +199,12 @@ class Snapshot:
         self.seq = None  # the helper's last UI event before it was read
 
     @classmethod
-    def from_xml(cls, xml):
-        return cls(parse_dump(xml))
+    def from_xml(cls, xml, hints=()):
+        return cls(parse_dump(xml, hints))
 
     def matches(self, target):
-        """Elements matching a target. A plain string means: that resource id, else that exact text or content
-        description, else the same ignoring case."""
+        """Elements matching a target. A plain string means: that resource id, else that exact text, content
+        description or placeholder, else the same ignoring case."""
         t = parse_target(target)
         # An element, perhaps from an earlier dump: its ref may number something else here.
         if is_element(t):
@@ -205,8 +216,8 @@ class Snapshot:
             wanted = t["any"]
             for test in (
                 lambda e: wanted in (e.id, e.resource_id),
-                lambda e: wanted in (e.text, e.desc),
-                lambda e: any(v and v.lower() == wanted.lower() for v in (e.text, e.desc)),
+                lambda e: wanted in (e.text, e.desc) or bool(e.hint) and wanted == e.hint,
+                lambda e: any(v and v.lower() == wanted.lower() for v in (e.text, e.desc, e.hint)),
             ):
                 hits = [e for e in self.elements if test(e)]
                 if hits:
@@ -218,7 +229,8 @@ class Snapshot:
         return [
             e
             for e in self.elements
-            if (wanted_id is None or wanted_id in (e.id, e.resource_id)) and (text is None or text in (e.text, e.desc))
+            if (wanted_id is None or wanted_id in (e.id, e.resource_id))
+            and (text is None or text in (e.text, e.desc) or bool(e.hint) and text == e.hint)
         ]
 
     def find(self, target):
@@ -242,9 +254,9 @@ class Snapshot:
         raise CtlError(f"{len(hits)} elements match {show_target(target)}; use a ref from snapshot: {'; '.join(listed)}")
 
     def contains_text(self, text):
-        """Whether any text or description contains the string, ignoring case."""
+        """Whether any text, description or placeholder contains the string, ignoring case."""
         wanted = text.lower()
-        return any(wanted in e.text.lower() or wanted in e.desc.lower() for e in self.elements)
+        return any(wanted in value.lower() for e in self.elements for value in (e.text, e.desc, e.hint))
 
     def texts(self):
         return [e.text or e.desc for e in self.elements if e.text or e.desc]

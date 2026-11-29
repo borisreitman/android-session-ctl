@@ -151,9 +151,14 @@ android-session-ctl screenshot shot.png
 | `helper ...` | the [resident helper](#resident-helper) |
 | `help` | all of the above |
 
-**Targets.** A target is a ref from the last snapshot (`e4`), a resource id, or the exact text or content description.
+**Targets.** A target is a ref from the last snapshot (`e4`), a resource id, or the exact text, content description or
+placeholder.
 `id:<id>` and `text:<text>` say which. A target that matches several elements is refused. A ref is refused as *stale*
 when its element has moved or changed since the snapshot.
+
+**Placeholders.** An empty field that shows a hint has no `text`; the hint is given apart, as `hint` (in
+`snapshot --text`, `"" hint="Your name"`). `text` does not list it. A target, a guard's `text` and `wait --text` still
+match it, since it is on the screen.
 
 **Wait criteria** are repeatable, and all must hold: `--text` (part of a text, ignoring case), `--id`, `--fragment`
 (resumed; quick), `--activity`. With `--gone`, none of them may hold.
@@ -404,7 +409,7 @@ The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
 
 | | |
 |---|---|
-| Looking | the XML `uiautomator dump` would write, made by the same Android class. It waits for 500 ms without a UI event. A screen still busy after 3 s is read anyway |
+| Looking | the XML `uiautomator dump` would write, made by the same Android class, with a list of the fields showing their [placeholder](#looking-and-acting). It waits for 500 ms without a UI event. A screen still busy after 3 s is read anyway |
 | Tapping | happens only if what is under the point is still what was checked; otherwise the tool looks again, up to three times. `tap --yes` checks nothing, and uses `input tap` |
 | `type` | taps the field, then sets its text directly, in any characters. `--focused`, and fields that do not accept this, use key presses (printable ASCII) |
 | `wait` | on text or ids only, reads again when the screen changes |

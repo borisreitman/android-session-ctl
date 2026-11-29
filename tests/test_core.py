@@ -13,10 +13,12 @@ from android_session_ctl.adb import CtlError, choose_device, parse_devices, quot
 from android_session_ctl.asc import AppSession
 from android_session_ctl.cli import main, parse_global, parse_options
 from android_session_ctl.devices import Devices
-from android_session_ctl.driver import Driver, check_package, input_text_chunks, key_code, parse_keyboard, parse_prefs
+from android_session_ctl.driver import (
+    Driver, check_package, guard_matches, input_text_chunks, key_code, parse_keyboard, parse_prefs,
+)  # fmt: skip
 from android_session_ctl.fragments import parse_activities, summarize
 from android_session_ctl.plugins import Plugins, add_plugin_dir, set_plugin_package
-from android_session_ctl.ui import REDACTED, Snapshot, describe_element
+from android_session_ctl.ui import REDACTED, Snapshot, describe_element, signature
 
 SAMPLE = Path(__file__).parent.parent / "sample-app" / "automation"
 
@@ -355,6 +357,52 @@ DUMPSYS = """TASK 1:com.example.app id=1
     Added Fragments:
       #0: NavHostFragment{4913086} (a1bb72c8)
 """
+
+
+class Placeholders(unittest.TestCase):
+    XML = (
+        '<hierarchy>'
+        '<node resource-id="a:id/name" class="android.widget.EditText" package="a" text="Your name" bounds="[0,0][10,10]" />'
+        '<node resource-id="a:id/typed" class="android.widget.EditText" package="a" text="Your name" bounds="[0,10][10,20]" />'
+        '<node resource-id="a:id/pin" class="android.widget.EditText" package="a" text="PIN" password="true" '
+        'bounds="[0,20][10,30]" />'
+        '</hierarchy>'
+    )
+    HINTS = [
+        ["a", "android.widget.EditText", "a:id/name", "[0,0][10,10]"],
+        ["a", "android.widget.EditText", "a:id/pin", "[0,20][10,30]"],
+    ]
+
+    def test_an_empty_field_has_no_text_only_a_hint(self):
+        ui = Snapshot.from_xml(self.XML, self.HINTS)
+        empty, typed, pin = ui.elements
+        self.assertEqual((empty.text, empty.hint, empty.raw_length), ("", "Your name", 0))
+        self.assertEqual((typed.text, typed.hint), ("Your name", ""), "the same words, typed in")
+        self.assertEqual((pin.text, pin.hint), ("", "PIN"), "an empty password field holds nothing to redact")
+        self.assertEqual(ui.texts(), ["Your name"])
+        printed = describe_element(empty)
+        self.assertNotIn("text", printed)
+        self.assertEqual(printed["hint"], "Your name")
+
+    def test_a_hint_still_finds_its_field(self):
+        ui = Snapshot.from_xml(self.XML, self.HINTS)
+        for target in ("PIN", "pin", "text:PIN"):
+            self.assertEqual([e.id for e in ui.matches(target)], ["pin"], target)
+        self.assertEqual(len(ui.matches("Your name")), 2)
+        self.assertTrue(ui.contains_text("pin"))
+        self.assertTrue(guard_matches({"text": "pin"}, ui.find("pin")))
+        self.assertFalse(guard_matches({"text": "pin"}, ui.find("typed")))
+
+    def test_a_ref_goes_stale_when_only_the_hint_differs(self):
+        one = Snapshot.from_xml(self.XML, self.HINTS).elements[0]
+        other = Snapshot.from_xml(self.XML.replace('text="Your name"', 'text="Other"', 1), self.HINTS).elements[0]
+        self.assertNotEqual(signature(one), signature(other))
+
+    def test_snapshot_text_and_the_driver_use_the_helpers_hints(self):
+        d, _ = make_driver(self)
+        d.device.xml = self.XML
+        d.helper.dump = lambda **options: {"xml": self.XML, "hints": self.HINTS, "id": "1", "seq": 1}
+        self.assertEqual(d.ui().find("name").hint, "Your name")
 
 
 class Parsers(unittest.TestCase):

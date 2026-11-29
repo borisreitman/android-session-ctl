@@ -365,6 +365,8 @@ def _run(argv, journal):
             d = describe_element(e)
             label = json.dumps(e.text or e.desc, ensure_ascii=False)
             flags = ",".join(d.get("flags", []))
+            if e.hint:
+                label += f" hint={json.dumps(e.hint, ensure_ascii=False)}"
             rows.append(f"{d['ref']:<4} {e.id or '-':<28} {e.class_name:<18} {label} {flags}".rstrip())
         return show_lines(rows)
     if command == "find":

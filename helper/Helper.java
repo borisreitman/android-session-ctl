@@ -19,6 +19,7 @@ package com.androidsessionctl;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.graphics.Point;
+import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Bundle;
@@ -34,6 +35,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
@@ -62,7 +64,7 @@ import java.util.regex.Pattern;
 
 public final class Helper {
     /** Raise this with every change here; the CLI reads it from this line and warns when the phone's is older. */
-    static final int VERSION = 1;
+    static final int VERSION = 2;
 
     /** The computer's public key, put here when the helper is built for it (android_session_ctl/helper.py). */
     static final String CLI_KEY = "";
@@ -334,10 +336,11 @@ public final class Helper {
             seen = eventCount; // before reading, so that a change during the dump counts as one after it
         }
         synchronized (this) {
-            String xml = readTree();
+            JSONArray hints = new JSONArray();
+            String xml = readTree(hints);
             String id = Process.myPid() + "-" + (++dumpCount);
             dumps.put(id, xml);
-            return new JSONObject().put("xml", xml).put("id", id).put("seq", seen).put("idle", idle);
+            return new JSONObject().put("xml", xml).put("hints", hints).put("id", id).put("seq", seen).put("idle", idle);
         }
     }
 
@@ -373,8 +376,8 @@ public final class Helper {
         }
     }
 
-    /** The XML `uiautomator dump` would write, made by the same class. */
-    private String readTree() throws Exception {
+    /** The XML `uiautomator dump` would write, made by the same class. `hints`, if given, gets what findHints finds. */
+    private String readTree(JSONArray hints) throws Exception {
         clearCache();
         AccessibilityNodeInfo root = automation.getRootInActiveWindow();
         for (int attempt = 0; root == null && attempt < 10; attempt++) {
@@ -395,10 +398,33 @@ public final class Helper {
         file.delete();
         try {
             write.invoke(null, root, file, display.getRotation(), size.x, size.y);
+            if (hints != null) findHints(root, new Rect(0, 0, size.x, size.y), hints);
             return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
         } finally {
             file.delete();
         }
+    }
+
+    /**
+     * The nodes showing their hint (an empty field's placeholder). The dump writes it as if it were their text, so they
+     * are listed beside it, each by its package, class, resource id and bounds as the dump has them.
+     */
+    private static void findHints(AccessibilityNodeInfo node, Rect display, JSONArray found) {
+        if (node.isShowingHintText()) {
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            bounds.intersect(display); // as the dump clips them
+            found.put(new JSONArray().put(string(node.getPackageName())).put(string(node.getClassName()))
+                    .put(string(node.getViewIdResourceName())).put(bounds.toShortString()));
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null && child.isVisibleToUser()) findHints(child, display, found); // those the dump has
+        }
+    }
+
+    private static String string(CharSequence text) {
+        return text == null ? "" : text.toString();
     }
 
     /** What a dump shows under a point: whatever a tap there could reach. */
@@ -426,7 +452,7 @@ public final class Helper {
     private synchronized JSONObject tap(String id, int x, int y) throws Exception {
         String before = dumps.get(id);
         if (before == null) throw new Refused("changed", "that dump is no longer held");
-        if (!under(before, x, y).equals(under(readTree(), x, y))) {
+        if (!under(before, x, y).equals(under(readTree(null), x, y))) {
             throw new Refused("changed", "the screen changed under that point");
         }
         long down = SystemClock.uptimeMillis();
