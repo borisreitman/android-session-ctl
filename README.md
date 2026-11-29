@@ -4,8 +4,6 @@ Drive an app on a connected Android phone from the shell, over `adb`, with plugi
 particular app. It is meant for testing and development, including by coding agents: instead of "tap at 360,417", a
 plugin offers "greet Ada" or "open settings".
 
-The Android counterpart of `browser-session-ctl` and `windows-session-ctl`.
-
 - **Nothing is added to the tested app.**
 - **No server on the computer.** Each command is one process. Plugins are Python files and run on the computer.
 - **JSON output.** Errors are `{"error": ...}` with a non-zero exit status.
@@ -200,6 +198,28 @@ android-session-ctl helper start [--idle <minutes>] [--port <number>]
 android-session-ctl helper upgrade [--force]
 ```
 
+### How it works
+
+The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
+
+- **Build.** `install` and `upgrade` put this computer's public key into a copy of the source, compile it with `javac`
+  and `d8`, and push the jar to `/data/local/tmp/android-session-ctl/helper.jar`.
+- **Run.** `app_process` starts it as the `shell` user, under the process name `asc_helper`, detached from the `adb`
+  command that started it. Its output goes to `helper.log` in the same folder.
+- **UI Automation.** It connects once, as `uiautomator` does, through internal Android classes reached by reflection,
+  and keeps the connection until it exits.
+- **Requests.** It listens on a local socket on the phone, `android-session-ctl-helper`. Each connection carries one
+  [authenticated](#authentication) request, as lines of JSON.
+
+| Request | What the helper does |
+|---|---|
+| `ping` | gives its version, process id and running time |
+| `dump` | waits for a quiet screen, then returns its XML. It keeps the last 8 dumps, to check taps against |
+| `changed` | waits for a UI event after a given one, for at most 30 s |
+| `tap` | taps a point, if what is under it is the same as in the dump named |
+| `set-text` | sets the text of the focused field, if it is the one named and is editable |
+| `stop` | exits |
+
 ### What changes while it runs
 
 | | |
@@ -225,15 +245,28 @@ before request signing was added, and have not been repeated since.
 ### Starting and stopping
 
 - Commands use the helper after `helper install` or `helper start` on this computer, until `helper stop`.
-- It **exits after 10 idle minutes** (`start --idle`). The next command finds it down and starts it again. So does a
-  command that loses it half way.
+- A command that finds it down starts it again. So does a command that loses it half way.
 - A tap or a text entry that was sent but not answered is **not repeated**, since it may have happened: the command
   fails and says so.
-- If it cannot be used, the command says why on stderr, ends the process and carries on with `uiautomator`. After a
-  failed start it is not tried again for a minute.
 - Copying it to the phone is always explicit (`install`, `upgrade`). A command warns when the version on the phone is
   not the expected one.
-- It does not survive a reboot; the next command starts it.
+
+### When it exits
+
+| When | What happens |
+|---|---|
+| **Idle** for 10 minutes | it disconnects from UI Automation and exits. `helper start --idle <minutes>` sets another limit, remembered for that phone |
+| `helper stop` | it is asked to exit, and killed if it is still there about 3 s later. Commands do not start it again |
+| `helper upgrade`, `install`, `start --idle` | any running helper is killed, and a new one started |
+| It does not start, or hangs | the command kills it |
+| A command cannot use it | the command says why on stderr and kills it. Looking carries on with `uiautomator`; an unanswered tap or text entry fails. After a failed start or connection, it is not tried again for a minute |
+| The phone reboots | it is gone. The next command starts it |
+
+- **Idle** means that no authenticated request is being handled, and none has been for the whole limit. Screen changes
+  and refused connections do not count. The limit is checked every 5 s, or more often if it is shorter.
+- When it exits by itself or on request, a disconnect that hangs does not keep it: the process is killed after 2 s.
+- It exits at once, with the reason in `helper.log`, if it cannot start: for example when its socket name is taken, as
+  by a helper already running, or when it cannot connect to UI Automation.
 
 **Stop it before UI Automator tests, Appium or your own `uiautomator dump`.** Android normally allows one UI Automation
 connection, and `uiautomator dump` is killed while the helper holds it. It connects without suspending accessibility
@@ -244,14 +277,29 @@ services such as TalkBack.
 The helper runs as `shell`, the user `adb` commands run as. It can read the screen, tap and type: the same that
 `adb shell uiautomator` and `adb shell input` already can, but it stays running. It is not root.
 
-- **Both ends sign with Ed25519; no key is shared.**
-  - This computer makes a key on first use, `~/.config/android-session-ctl/helper-key.pem`, readable by you alone. The
-    private half stays there. The public half is built into the helper, which obeys no other.
-  - The helper makes its own pair at each start. Its private half is only in memory; its public half is written where
-    only `shell` can read it. The computer sends nothing to anything that cannot sign with it.
-  - Each connection uses new random numbers, so a recorded signature cannot be used again.
-- The socket on the phone also accepts only the `shell` and root users.
+- The socket on the phone accepts only the `shell` and root users. Other connections are closed unanswered.
 - The computer reaches it on `127.0.0.1:8767`, through `adb forward`.
+- Every request must also be signed, as follows.
+
+#### Authentication
+
+Both ends sign with Ed25519, and no key is shared.
+
+| Key pair | Made | Private half | Public half |
+|---|---|---|---|
+| computer's | on first use | `~/.config/android-session-ctl/helper-key.pem`, readable by you alone, without a passphrase | built into the helper |
+| helper's | at each start | only in the helper's memory | `helper.pub` in its folder on the phone, readable by `shell` and root |
+
+The computer reads `helper.pub` over `adb` and remembers it until it no longer matches. Each connection then goes:
+
+1. The computer sends a new random number.
+2. The helper answers with its own new random number, and signs both.
+3. The computer checks that signature. Only if it is the helper's does it send the request, signed together with both
+   numbers.
+4. The helper checks that signature against the key it was built with. Only if it is right does it act.
+
+- New numbers each time mean that a recorded signature cannot be used again.
+- This proves who is at each end, but **encrypts nothing**. The helper's answer to the request is not signed.
 - A phone's helper obeys one computer. On a second computer, `helper upgrade` rebuilds it for that one.
 
 What an ordinary app on the phone could do, as tried with a test app on the A13:
