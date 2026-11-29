@@ -1,0 +1,540 @@
+"""No phone needed: parsers, matching, guards, options and plugin loading."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from android_session_ctl.adb import CtlError, choose_device, parse_devices, quote, run
+from android_session_ctl.asc import AppSession
+from android_session_ctl.cli import main, parse_global, parse_options
+from android_session_ctl.driver import Driver, check_package, input_text_chunks, key_code, parse_keyboard, parse_prefs
+from android_session_ctl.fragments import parse_activities, summarize
+from android_session_ctl.plugins import Plugins, add_plugin_dir, set_plugin_package
+from android_session_ctl.ui import REDACTED, Snapshot, describe_element
+
+SAMPLE = Path(__file__).parent.parent / "sample-app" / "automation"
+
+
+def temp(case, name):
+    directory = tempfile.TemporaryDirectory(prefix=f"asc-{name}-")
+    case.addCleanup(directory.cleanup)
+    return directory.name
+
+
+def node(children="", **attrs):
+    every = {
+        "text": "", "resource-id": "", "class": "android.widget.TextView", "package": "com.example.app", "content-desc": "",
+        "enabled": "true", "clickable": "false", "password": "false", "focused": "false", "scrollable": "false",
+        "bounds": "[0,0][100,100]",
+    }  # fmt: skip
+    every.update({("resource-id" if k == "rid" else "class" if k == "cls" else k): v for k, v in attrs.items()})
+    opening = "<node " + " ".join(f'{k}="{v}"' for k, v in every.items())
+    return f"{opening}>{children}</node>" if children else f"{opening} />"
+
+
+XML = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">{}</hierarchy>UI hierchary dumped to: /dev/tty".format(
+    node(
+        cls="android.widget.FrameLayout",
+        bounds="[0,0][720,1600]",
+        children=node(rid="com.example.app:id/title", text="Tom &amp; &quot;Jerry&quot; &gt; 1&#10;two", bounds="[0,0][720,100]")
+        + node(
+            rid="com.example.app:id/row",
+            clickable="true",
+            enabled="false",
+            bounds="[0,100][720,200]",
+            children=node(text="Row label", bounds="[10,110][300,190]"),
+        )
+        + node(rid="com.example.app:id/pin", text="1234", password="true", cls="android.widget.EditText", bounds="[0,200][720,300]")
+        + node(rid="com.example.app:id/ok", text="OK", clickable="true", bounds="[0,300][360,400]")
+        + node(text="OK", clickable="true", bounds="[360,300][720,400]")
+        + node(rid="com.example.app:id/empty", bounds="[0,0][0,0]"),
+    )
+)
+
+
+class FakeDevice:
+    """Records what would touch the screen, not the queries."""
+
+    serial = "TEST"
+
+    def __init__(self):
+        self.sent = []
+        self.xml = XML
+
+    def shell(self, command, **options):
+        if command.startswith("input "):
+            self.sent.append(command)
+        return ""
+
+    def exec_out(self, command, **options):
+        return self.xml
+
+
+def make_driver(case, **options):
+    device = FakeDevice()
+    return Driver(device, cache_dir=temp(case, "cache"), **options), device.sent
+
+
+class UiDump(unittest.TestCase):
+    def test_elements_entities_passwords_tree(self):
+        ui = Snapshot.from_xml(XML)
+        self.assertEqual(ui.find("title").text, 'Tom & "Jerry" > 1\ntwo')
+        self.assertEqual(ui.find("pin").text, REDACTED)
+        self.assertNotIn("1234", json.dumps([describe_element(e) for e in ui.elements]))
+        self.assertNotIn("1234", repr(ui.elements))
+        self.assertEqual(ui.find("Row label").parent.id, "row")
+        self.assertIsNone(ui.find("empty"), "zero-sized elements are not listed")
+        self.assertTrue(ui.contains_text("jerry"))
+        with self.assertRaisesRegex(CtlError, "Not a UI dump"):
+            Snapshot.from_xml("ERROR: could not get idle state.")
+        with self.assertRaisesRegex(CtlError, "cut short"):
+            Snapshot.from_xml(XML[:200])
+        self.assertEqual(Snapshot.from_xml('<hierarchy rotation="0" />').elements, [])
+
+    def test_single_quoted_attributes(self):
+        xml = """<hierarchy><node resource-id="a:id/q" text='it&apos;s "quoted" > x' bounds="[0,0][9,9]" /></hierarchy>"""
+        self.assertEqual(Snapshot.from_xml(xml).find("q").text, """it's "quoted" > x""")
+
+    def test_characters_an_xml_parser_would_refuse(self):
+        def text(written):
+            return Snapshot.from_xml(f'<hierarchy><node text="{written}" bounds="[0,0][9,9]" /></hierarchy>').elements[0].text
+
+        self.assertEqual(text("&#128512;"), "😀")
+        self.assertEqual(text("a&#55357;&#56832;b"), "a😀b", "as two UTF-16 halves")
+        self.assertEqual(text("&#65;&#55357;&#56832;"), "A😀")
+        self.assertEqual(text("x&#1;&#55357;y"), "x��y")
+        self.assertEqual(text("x\x01y"), "x�y")
+        self.assertEqual(text("&amp;#55357;"), "&#55357;", "text that only looks like a reference")
+
+    def test_targets(self):
+        ui = Snapshot.from_xml(XML)
+        self.assertEqual(ui.one("ok").id, "ok")
+        self.assertEqual(ui.one("com.example.app:id/ok").id, "ok")
+        with self.assertRaisesRegex(CtlError, "2 elements match"):
+            ui.one("OK")
+        self.assertEqual(ui.one({"id": "ok", "text": "OK"}).id, "ok")
+        with self.assertRaisesRegex(CtlError, "Not on screen"):
+            ui.one("nothing")
+        with self.assertRaisesRegex(CtlError, "Bad target"):
+            ui.one({"name": "ok"})
+        self.assertTrue(ui.disabled(ui.find("Row label")), "a label inside a disabled row")
+        self.assertFalse(ui.disabled(ui.find("title")))
+
+
+class Refs(unittest.TestCase):
+    def test_usable_after_a_snapshot_refused_when_stale(self):
+        d, sent = make_driver(self)
+        with self.assertRaisesRegex(CtlError, "run `snapshot` first"):
+            d.click("e1")
+        ok = d.snapshot().find("ok")
+        self.assertEqual(os.stat(d.ref_file()).st_mode & 0o777, 0o600)
+        d.click(ok.ref)
+        self.assertEqual(sent, ["input tap 180 350"])
+        d.device.xml = XML.replace('text="OK"', 'text="Cancel"')
+        with self.assertRaisesRegex(CtlError, "Stale"):
+            d.click(ok.ref)
+
+    def test_an_element_as_a_target_means_that_element(self):
+        def button(name, y):
+            return node(rid=f"com.example.app:id/{name}", clickable="true", bounds=f"[0,{y}][100,{y + 100}]")
+
+        def dump(*nodes):
+            return f"<hierarchy>{''.join(nodes)}</hierarchy>"
+
+        cancel, ok = button("cancel", 0), button("ok", 100)
+        d, sent = make_driver(self)
+        d.device.xml = dump(cancel, ok)
+
+        held = d.ui().find("ok")  # e2, and no snapshot saved
+        d.click(held)
+        d.snapshot()  # saves e1 = cancel, e2 = ok
+        d.device.xml = dump(ok, cancel)  # now ok is e1
+        moved = d.ui().find("ok")
+        d.click(moved)
+        d.click(describe_element(moved))  # the printed form, as `click` returns it
+        self.assertEqual(sent, ["input tap 50 150"] * 3)
+
+        # Looking an element up in another dump follows the element too.
+        self.assertEqual(d.ui().find(held).id, "ok")
+
+        d.device.xml = dump(cancel)
+        with self.assertRaisesRegex(CtlError, "Stale"):
+            d.click(held)
+        self.assertIsNone(d.ui().find(held))
+        self.assertEqual(len(sent), 3)
+
+
+class Acting(unittest.TestCase):
+    def test_disabled_controls_are_not_tapped(self):
+        d, sent = make_driver(self)
+        with self.assertRaisesRegex(CtlError, "Disabled"):
+            d.click("Row label")
+        self.assertEqual(sent, [])
+
+    def test_guards_stop_click_and_tap_unless_yes(self):
+        def guards_for(package):
+            return [{"id": "ok", "reason": "it erases"}] if package == "com.example.app" else []
+
+        d, sent = make_driver(self, guards_for=guards_for)
+        with self.assertRaisesRegex(CtlError, "Refused: it erases"):
+            d.click("ok")
+        with self.assertRaisesRegex(CtlError, "Refused"):
+            d.tap(100, 350)
+        d.tap(500, 350)
+        self.assertEqual(sent, ["input tap 500 350"])
+        allowed, sent = make_driver(self, guards_for=guards_for, yes=True)
+        allowed.click("ok")
+        self.assertEqual(sent, ["input tap 180 350"])
+
+    def test_coordinates(self):
+        d, sent = make_driver(self, yes=True)
+        d.tap("10.5", "20.4")
+        self.assertEqual(sent, ["input tap 11 20"])
+        for bad in ((None, 1), ("x", 1), (-1, 1), ("nan", 1)):
+            with self.assertRaisesRegex(CtlError, "two coordinates"):
+                d.tap(*bad)
+        self.assertEqual(d.swipe("1", "2", "3", "4"), {"swiped": [1, 2, 3, 4, 300]})
+        with self.assertRaisesRegex(CtlError, "swipe needs"):
+            d.swipe("1")
+
+    def test_wait_for_times_out_with_exit_code_124(self):
+        d, _ = make_driver(self)
+        with self.assertRaises(CtlError) as caught:
+            d.wait_for(lambda: False, timeout=0, what="x")
+        self.assertEqual(caught.exception.exit_code, 124)
+
+    def test_wait_text_and_gone(self):
+        d, _ = make_driver(self)
+        self.assertTrue(d.wait(text=["row"], timeout=0)["found"])
+        self.assertTrue(d.wait(text="row", timeout=0)["found"], "one string is one text")
+        self.assertTrue(d.wait(id=["missing"], gone=True, timeout=0)["gone"])
+        for criteria in ({"text": ["row", "absent"]}, {"text": ["row"], "gone": True}):
+            with self.assertRaisesRegex(CtlError, "Timed out"):
+                d.wait(timeout=0, **criteria)
+
+
+DUMPSYS = """TASK 1:com.example.app id=1
+  ACTIVITY com.example.app/.MainActivity abc123 pid=42
+    Local Activity 1 State:
+      mResumed=true mStopped=false mFinished=false
+      Active Fragments:
+        #0: ReportFragment{9d4af3 #0 androidx.lifecycle.report_fragment_tag}
+          mFragmentId=#0 mContainerId=#0 mTag=x
+          mState=5 mIndex=0
+    Local FragmentActivity 1 State:
+      mCreated=true mResumed=true mStopped=false    Active Fragments:
+    NavHostFragment{4913086} (a1bb72c8-bf7d id=0x7f0a0239)
+        mFragmentId=#7f0a0239 mContainerId=#7f0a0239 mTag=null
+        mState=7 mWho=a
+          HomeFragment{5a8766b} (81bd06a3 id=0x7f0a0239 tag=t)
+              mFragmentId=#7f0a0239 mContainerId=#7f0a0239
+              mState=7 mWho=b
+              mParentFragment=NavHostFragment{4913086} (a1bb72c8)
+                ListFragment{9620c2} (879b1825 id=0x7f0a01c8)
+                    mFragmentId=#7f0a01c8 mContainerId=#7f0a01c8
+                    mState=7 mWho=c
+          OldFragment{bb5840a} (1c14c443 id=0x7f0a0239)
+              mFragmentId=#7f0a0239 mContainerId=#7f0a0239
+              mState=1 mWho=d
+    Added Fragments:
+      #0: NavHostFragment{4913086} (a1bb72c8)
+"""
+
+
+class Parsers(unittest.TestCase):
+    def test_fragments(self):
+        [activity] = parse_activities(DUMPSYS)
+        self.assertEqual(activity["activity"], "com.example.app.MainActivity")
+        self.assertTrue(activity["resumed"])
+        self.assertEqual(
+            [(f["name"], f["depth"], f["state"]) for f in activity["fragments"]],
+            [("NavHostFragment", 0, 7), ("HomeFragment", 1, 7), ("ListFragment", 2, 7), ("OldFragment", 1, 1)],
+        )
+        self.assertEqual(summarize(activity), {"resumed": ["HomeFragment", "ListFragment"], "screen": ["ListFragment"]})
+
+    def test_never_guess_between_several_devices(self):
+        listed = parse_devices("List of devices attached\nABC123 device usb:1 model:SM_A136W\nemulator-5554 device model:sdk\n\n")
+        with self.assertRaisesRegex(CtlError, "Several devices"):
+            choose_device(listed)
+        self.assertEqual(choose_device(listed, "abc")["serial"], "ABC123")
+        self.assertEqual(choose_device(listed, "sm_a1")["serial"], "ABC123")
+        self.assertEqual(choose_device(listed[1:])["serial"], "emulator-5554")
+        with self.assertRaisesRegex(CtlError, "No device matches"):
+            choose_device(listed, "zzz")
+        with self.assertRaisesRegex(CtlError, "Accept the USB debugging prompt"):
+            choose_device(parse_devices("X unauthorized usb:1"))
+
+    def test_typing_keys_quoting(self):
+        self.assertEqual(input_text_chunks("hi there"), ["hi%sthere"])
+        self.assertEqual(input_text_chunks("a%sb"), ["a%", "sb"])
+        with self.assertRaisesRegex(CtlError, "ASCII"):
+            input_text_chunks("café")
+        self.assertEqual(key_code("back"), "KEYCODE_BACK")
+        with self.assertRaisesRegex(CtlError, "Unknown key"):
+            key_code("back; reboot")
+        self.assertEqual(quote("it's $x"), """'it'\\''s $x'""")
+
+    def test_nothing_unchecked_reaches_the_devices_shell(self):
+        # A trailing newline would end the command and start another.
+        for bad in ("com.example.app\n", "com.exämple.app", "com.example.app;reboot"):
+            with self.assertRaisesRegex(CtlError, "Not a package name"):
+                check_package(bad)
+        with self.assertRaisesRegex(CtlError, "Unknown key"):
+            key_code("4\n")
+        self.assertEqual(quote("a\n"), "'a\n'")
+        d, _ = make_driver(self)
+        with self.assertRaisesRegex(CtlError, "Bad directory"):
+            d.list_files("com.example.app", "x\n")
+        with self.assertRaisesRegex(CtlError, "Bad preferences file"):
+            d.prefs("com.example.app", "x\n", ["k"])
+        with self.assertRaisesRegex(CtlError, "keys to read"):
+            d.prefs("com.example.app", "x", ["k\n"])
+        with self.assertRaisesRegex(CtlError, "--since"):
+            d.logs(since="11-29 14:03:12.000\n")
+
+    def test_keyboard_detected_and_closed_before_a_tap_that_it_covers(self):
+        keyboard = (
+            "  mInputShown=true\n  InsetsSource type=ITYPE_IME frame=[0,320][720,1600] visibleFrame=[0,320][720,1600] visible=true"
+        )
+        self.assertEqual(parse_keyboard(keyboard), {"shown": True, "top": 320})
+        self.assertEqual(parse_keyboard("  mInputShown=false"), {"shown": False, "top": None})
+        d, sent = make_driver(self)
+        up = True
+
+        def shell(command, **options):
+            nonlocal up
+            if command.startswith("dumpsys input_method"):
+                return keyboard if up else "mInputShown=false"
+            if "KEYCODE_BACK" in command:
+                up = False
+            sent.append(command)
+            return ""
+
+        d.device.shell = shell
+        d.click("ok")  # at y=350, under the keyboard
+        self.assertEqual(sent, ["input keyevent KEYCODE_BACK", "input tap 180 350"])
+        self.assertEqual(d.hide_keyboard(), {"hidden": False})
+
+    def test_preferences_xml(self):
+        self.assertEqual(
+            parse_prefs('<boolean name="on" value="true" />\n<int name="n" value="3" />\n<string name="s">a &amp; b</string>'),
+            {"on": True, "n": 3, "s": "a & b"},
+        )
+        # As grep gives them: indented, and only the first line of a longer value.
+        self.assertEqual(
+            parse_prefs('    <long name="t" value="9" />\n    <string name="long">first\n    <float name="f" value="1.5" />\n'),
+            {"t": 9, "f": 1.5},
+        )
+
+    def test_options(self):
+        options, rest = parse_global(["-d", "x", "plugin.a", "m", "--flag", "--yes", "--", "--yes"])
+        self.assertEqual((options["device"], options["yes"], rest), ("x", True, ["plugin.a", "m", "--flag", "--yes"]))
+        self.assertEqual(
+            parse_options(["--tag", "A", "--tag", "B", "x"], {"--tag": "list"}, "logs"), ({"tag": ["A", "B"]}, ["x"])
+        )
+        with self.assertRaisesRegex(CtlError, "unknown option"):
+            parse_options(["--nope"], {}, "logs")
+
+    def test_programs_here(self):
+        self.assertEqual(run("printf", ["a\\r\\n"]), "a\r\n", "line endings are left alone")
+        self.assertEqual(run("cat", []), "", "no input is taken from the caller")
+        with self.assertRaisesRegex(CtlError, "adb not found"):
+            run("/no/such/adb", [])
+        with self.assertRaisesRegex(CtlError, "thing failed: oops"):
+            run("sh", ["-c", "echo oops >&2; exit 3"], name="thing")
+        with self.assertRaisesRegex(CtlError, "timed out"):
+            run("sleep", ["5"], timeout=0.1)
+
+
+class PluginLoading(unittest.TestCase):
+    def setUp(self):
+        self.dir = temp(self, "plugins")
+        self.env = {"ANDROID_SESSION_CTL_CONFIG_DIR": temp(self, "config")}
+
+    def write(self, name, source):
+        Path(self.dir, name).write_text(source, encoding="utf-8")
+
+    def test_found_on_the_path_public_methods_only_guards_fail_closed(self):
+        self.write(
+            "demo.py",
+            """
+class Plugin:
+    package = "com.example.app"
+    guards = [{"id": "ok", "reason": "no"}]
+    def __init__(self, asc): self.asc = asc
+    def help(self): return "help"
+    def say_hello(self, name): return self.asc.package + " " + name
+    def _private(self): return 1
+    @property
+    def shown(self): return 1
+""",
+        )
+        self.write("_shared.py", "raise RuntimeError('not a plugin')")
+        add_plugin_dir(self.dir, self.env)
+        plugins = Plugins(env=self.env)
+        self.assertEqual([p["namespace"] for p in plugins.found()], ["demo"])
+        self.assertEqual(plugins.invoke("demo", [], None), "help")
+        self.assertEqual(plugins.invoke("demo", ["say-hello", "you"], None), "com.example.app you")
+        for bad in ("_private", "__init__", "--init--", "to-string", "asc", "package", "shown", "missing"):
+            with self.assertRaisesRegex(CtlError, "no method"):
+                plugins.invoke("demo", [bad], None)
+        for args in (["say-hello"], ["say-hello", "a", "b"]):
+            with self.assertRaisesRegex(CtlError, "plugin.demo say-hello: .*argument"):
+                plugins.invoke("demo", args, None)
+        with self.assertRaisesRegex(CtlError, "No plugin 'other'"):
+            plugins.load("other")
+        self.assertEqual(len(plugins.guards_for("com.example.app")), 1)
+        self.assertEqual(plugins.guards_for("com.other.app"), [])
+        self.assertFalse(Path(self.dir, "__pycache__").exists(), "nothing is left in the app's repository")
+
+        self.write("broken.py", "class Plugin(")
+        with self.assertRaisesRegex(CtlError, "Cannot read safety guards"):
+            Plugins(env=self.env).guards_for("com.example.app")
+
+    def test_another_build_of_the_app_and_guards_follow_it(self):
+        self.write(
+            "demo.py",
+            r"""
+class Plugin:
+    package = "com.example.app"
+    variants = r"^com\.example\.app(\.\w+)*$"
+    guards = [{"id": "ok"}]
+    def __init__(self, asc): self.asc = asc
+    def help(self): pass
+    def which(self): return self.asc.package
+""",
+        )
+        add_plugin_dir(self.dir, self.env)
+
+        def guarded(plugins, package):
+            return len(plugins.guards_for(package)) == 1
+
+        usual = Plugins(env=self.env)
+        self.assertEqual(usual.invoke("demo", ["which"], None), "com.example.app")
+        self.assertTrue(guarded(usual, "com.example.app.debug"), "a recognised variant, not selected")
+        self.assertFalse(guarded(usual, "org.me.build"))
+
+        once = Plugins(env=self.env, app="org.me.build")
+        self.assertEqual(once.invoke("demo", ["which"], None), "org.me.build")
+        self.assertTrue(guarded(once, "org.me.build"))
+
+        set_plugin_package("demo", "org.me.saved", self.env)
+        saved = Plugins(env=self.env)
+        self.assertTrue(guarded(saved, "org.me.saved"), "a core click is covered too")
+        self.assertEqual(saved.invoke("demo", ["which"], None), "org.me.saved")
+        self.assertEqual(Plugins(env=self.env, app="org.me.build").invoke("demo", ["which"], None), "org.me.build")
+
+        set_plugin_package("demo", None, self.env)
+        self.assertEqual(Plugins(env=self.env).package_for("demo")["from"], "default")
+        with self.assertRaisesRegex(CtlError, "Not a package name"):
+            set_plugin_package("demo", "not a package", self.env)
+        with self.assertRaisesRegex(CtlError, "Not a package name"):
+            Plugins(env=self.env, app="x; reboot")
+
+
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        patched = mock.patch.dict(os.environ, {"ANDROID_SESSION_CTL_CONFIG_DIR": temp(self, "config"), "ADB": "/no/such/adb"})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def command(self, *args):
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with contextlib.redirect_stdout(output):
+            code = main(list(args))
+        output.seek(0)
+        return code, output.read()
+
+    def test_output_and_exit_status(self):
+        self.assertEqual(self.command()[0], 1)
+        self.assertEqual(self.command("help")[0], 0)
+        code, output = self.command("status")
+        self.assertEqual(code, 1)
+        self.assertIn("adb not found", json.loads(output)["error"])
+        code, output = self.command("--app", "a.b", "status")
+        self.assertIn("--app applies to plugin commands", json.loads(output)["error"])
+
+    def test_the_sample_plugin_gives_help_without_a_phone(self):
+        code, output = self.command("--plugin-dir", str(SAMPLE), "plugin.sample")
+        self.assertEqual((code, json.loads(output)["namespace"]), (0, "sample"))
+        code, output = self.command("--plugin-dir", str(SAMPLE), "plugin-list")
+        self.assertEqual([p["namespace"] for p in json.loads(output)["plugins"]], ["sample"])
+
+
+# A phone whose focused window is `front`; the UI dump is always com.example.app's.
+def phone(case, front, focused_app=None, keyboard=False):
+    d, sent = make_driver(case)
+
+    def shell(command, **options):
+        if "mCurrentFocus" in command:
+            return f"  mCurrentFocus=Window{{1a u0 {front}}}"
+        if "mFocusedApp" in command:
+            return f"  mFocusedApp=ActivityRecord{{2b u0 {focused_app}/.Main}} t1}}"
+        if command.startswith("dumpsys input_method"):
+            return "mInputShown=true" if keyboard else "mInputShown=false"
+        if command.startswith("input "):
+            sent.append(command)
+        return ""
+
+    d.device.shell = shell
+    return d, sent
+
+
+class OwnApp(unittest.TestCase):
+    def test_a_plugin_acts_only_on_its_own_app(self):
+        d, sent = phone(self, "com.other.app/.Main", keyboard=True)
+        mine = AppSession(d, "com.example.mine")  # the dump shows com.example.app
+        for action in (
+            lambda: mine.click("ok"),
+            lambda: mine.click("no such id"),
+            lambda: mine.type("pin", "1"),
+            lambda: mine.type(None, "1"),
+            lambda: mine.press("back"),
+            lambda: mine.scroll("down"),
+            lambda: mine.hide_keyboard(),
+        ):
+            with self.assertRaisesRegex(CtlError, r"Refused: .* not com\.example\.mine"):
+                action()
+        self.assertEqual(sent, [], "nothing reached the phone")
+
+        d.press("back")  # the command line is not limited
+        self.assertEqual(sent, ["input keyevent KEYCODE_BACK"])
+
+    def test_a_plugins_own_app_and_apps_a_call_allows(self):
+        d, sent = phone(self, "com.example.app/com.example.app.Main")
+        app = AppSession(d, "com.example.app")
+        app.click("ok")
+        app.press("back", "KEYCODE_A")
+        app.type(None, "hi")
+        app.scroll("down")
+        self.assertEqual(len(sent), 4)
+
+        d, sent = phone(self, "com.google.android.permissioncontroller/.Grant")
+        asking = AppSession(d, "com.example.app")
+        with self.assertRaisesRegex(CtlError, "Refused"):
+            asking.press("back")
+        asking.press("back", allow=asking.permission_prompts)
+        self.assertEqual(sent, ["input keyevent KEYCODE_BACK"])
+
+        AppSession(make_driver(self)[0], "com.example.mine").click("ok", allow="com.example.app")
+
+    def test_pop_up_menus_count_as_their_app_the_notification_shade_does_not(self):
+        d, sent = phone(self, "PopupWindow:3c4d", focused_app="com.example.app")
+        AppSession(d, "com.example.app").press("back")
+        self.assertEqual(len(sent), 1)
+        with self.assertRaisesRegex(CtlError, "Refused"):
+            AppSession(d, "com.example.mine").press("back")
+
+        d, sent = phone(self, "NotificationShade", focused_app="com.example.app")
+        with self.assertRaisesRegex(CtlError, "NotificationShade is on screen"):
+            AppSession(d, "com.example.app").press("back")
+        self.assertEqual(sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

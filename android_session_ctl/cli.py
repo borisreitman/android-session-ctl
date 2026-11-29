@@ -1,0 +1,349 @@
+"""android-session-ctl: drive an app on a connected Android phone, over adb.
+
+CLI --adb--> phone            app plugins (<name>.py) run here, on the computer
+"""
+
+import json
+import math
+import os
+import sys
+import time
+import traceback
+
+from .adb import CtlError, connect, list_devices
+from .driver import Driver
+from .helper import Helper
+from .plugins import Plugins, add_plugin_dir, load_config, remove_plugin_dir, set_plugin_package
+from .ui import Element, describe_element
+
+USAGE = """Drive an app on a connected Android phone or emulator, from the shell.
+
+  android-session-ctl devices
+  android-session-ctl status                      model, Android version, screen, lock, focused app
+  android-session-ctl screen [package]            activity and live fragments (quick)
+  android-session-ctl snapshot [--text]           elements on screen with refs e1, e2, ... (about 2 s)
+  android-session-ctl find <target>               matching elements
+  android-session-ctl text                        the visible texts
+  android-session-ctl click <target>
+  android-session-ctl type <target> <text> [--append] [--submit]
+  android-session-ctl type --focused <text> [--submit]
+  android-session-ctl press <key>...              back, home, enter, tab, delete, ... or KEYCODE_x
+  android-session-ctl hide-keyboard               close it if it is up (click and type do this when it is in the way)
+  android-session-ctl scroll [down|up|left|right] [--in <target>]
+  android-session-ctl tap <x> <y>
+  android-session-ctl swipe <x1> <y1> <x2> <y2> [ms]
+  android-session-ctl wait <criteria> [--gone] [--timeout s] [--interval ms]
+        criteria (repeatable, all must hold): --text S (part of a text), --id ID,
+        --fragment Name (resumed, quick), --activity Name. Exit code 124 on timeout.
+  android-session-ctl screenshot [path]
+  android-session-ctl logs [--tag T]... [--grep S|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]
+  android-session-ctl logs mark                   the device time, to pass to --since later
+  android-session-ctl app <package>               installed version, debuggable, process id
+  android-session-ctl launch | stop | restart <package>
+  android-session-ctl install <apk>               replaces the app and keeps its data
+  android-session-ctl helper status | install | upgrade [--force] | start [--idle <minutes>] | stop
+        a program that stays on the phone, so that looking at the screen is quicker and `type` takes
+        any characters. Optional. Once installed or started, commands use it, and start it again if it
+        is down (it exits after 10 idle minutes), until `helper stop`. Stop it before UI Automator
+        tests or Appium. It is reached on port 8767 here; `install` and `start` take --port <number>.
+  android-session-ctl plugin.<name> [method] [args...]
+  android-session-ctl plugin-list
+  android-session-ctl plugin-path [list | add <dir> | remove <dir>]
+  android-session-ctl plugin-package <name> [<application id> | --reset]
+        show or save which build of its app a plugin drives (a developer's own id, say)
+
+<target>  a ref from the last snapshot (e4), or a resource id, or the exact text or content
+          description. id:<id> and text:<text> say which. Several matches are refused.
+
+Options, anywhere before a "--":
+  -d, --device <serial|model>   which device, when several are connected
+                                (also $ANDROID_SESSION_CTL_DEVICE, $ANDROID_SERIAL)
+  --plugin-dir <dir>            look for plugins here first (repeatable;
+                                also $ANDROID_SESSION_CTL_PLUGINS)
+  --app <application id>        run a plugin against this build of its app, this once
+  --yes                         do what a plugin guards (erase data, buy, link a device, ...)
+
+Output is JSON on stdout; errors are {"error": ...} with a non-zero exit status."""
+
+
+def _encode(value):
+    if isinstance(value, Element):
+        return describe_element(value)
+    raise TypeError(f"{type(value).__name__} cannot be printed as JSON")
+
+
+def out(value):
+    print(json.dumps(value, indent=2, ensure_ascii=False, default=_encode))
+
+
+def lines(items):
+    for line in items:
+        print(line)
+
+
+def parse_global(argv):
+    """Take the options every command shares; the rest is the command's own."""
+    options = {"device": None, "app": None, "plugin_dirs": [], "yes": False}
+    rest = []
+    args = iter(argv)
+    for arg in args:
+        if arg == "--":
+            rest.extend(args)
+        elif arg == "--yes":
+            options["yes"] = True
+        elif arg in ("-d", "--device", "--plugin-dir", "--app"):
+            value = next(args, None)
+            if not value:
+                raise CtlError(f"{arg} needs a value")
+            if arg == "--plugin-dir":
+                options["plugin_dirs"].append(value)
+            else:
+                options["app" if arg == "--app" else "device"] = value
+        else:
+            rest.append(arg)
+    return options, rest
+
+
+def parse_options(args, spec, command):
+    """Parse a command's own options. spec: {"--name": "flag" | "value" | "list"}"""
+    options = {}
+    positional = []
+    rest = iter(args)
+    for arg in rest:
+        kind = spec.get(arg)
+        if not kind:
+            if arg.startswith("--"):
+                raise CtlError(f"{command}: unknown option {arg}")
+            positional.append(arg)
+            continue
+        key = arg[2:]
+        if kind == "flag":
+            options[key] = True
+            continue
+        value = next(rest, None)
+        if value is None:
+            raise CtlError(f"{command}: {arg} needs a value")
+        if kind == "list":
+            options.setdefault(key, []).append(value)
+        else:
+            options[key] = value
+    return options, positional
+
+
+def _number(value, name, fallback=None):
+    if value is None:
+        return fallback
+    try:
+        n = float(value)
+    except ValueError:
+        n = math.nan
+    if not math.isfinite(n) or n < 0:
+        raise CtlError(f"--{name} takes a non-negative number, got '{value}'")
+    return int(n) if n.is_integer() else n
+
+
+def _required(value, usage):
+    if not value:
+        raise CtlError(f"usage: {usage}")
+    return value
+
+
+def _first(args):
+    return args[0] if args else None
+
+
+def _run(argv):
+    options_for_all, rest = parse_global(argv)
+    command = _first(rest)
+    args = rest[1:]
+    if command in (None, "", "help", "--help", "-h"):
+        print(USAGE)
+        return 0 if command else 1
+    app = options_for_all["app"]
+    plugin_dirs = options_for_all["plugin_dirs"]
+    if app is not None and not command.startswith("plugin.") and command != "plugin-package":
+        raise CtlError("--app applies to plugin commands; other commands take the package as an argument")
+    plugins = Plugins(flag_dirs=plugin_dirs, app=app)
+
+    # Commands that need no device.
+    if command == "devices":
+        return out(list_devices())
+    if command == "plugin-list":
+        return out({"path": plugins.dirs, "plugins": plugins.found()})
+    if command == "plugin-package":
+        usage = "plugin-package <name> [<application id> | --reset]"
+        name = _required(_first(args), usage)
+        if len(args) > 2 or app:
+            raise CtlError(f"usage: {usage}")
+        plugins.load(name)  # refuse a name that is no plugin
+        if len(args) == 2:
+            set_plugin_package(name, None if args[1] == "--reset" else args[1])
+        return out(Plugins(flag_dirs=plugin_dirs).package_for(name))
+    if command == "plugin-path":
+        action = args[0] if args else "list"
+        directory = args[1] if len(args) > 1 else None
+        if action == "list":
+            return out(load_config()["pluginDirs"])
+        if action == "add":
+            return out(add_plugin_dir(_required(directory, "plugin-path add <dir>")))
+        if action == "remove":
+            return out(remove_plugin_dir(_required(directory, "plugin-path remove <dir>")))
+        raise CtlError("usage: plugin-path [list | add <dir> | remove <dir>]")
+
+    is_plugin = command.startswith("plugin.")
+    namespace = command.removeprefix("plugin.")
+    # A plugin's help needs no phone.
+    if is_plugin and (not args or args[0] == "help"):
+        return out(plugins.invoke(namespace, ["help"], None))
+
+    def driver():
+        device = connect(wanted=options_for_all["device"])
+        return Driver(device, yes=options_for_all["yes"], guards_for=plugins.guards_for, helper=Helper(device))
+
+    if is_plugin:
+        plugins.load(namespace)  # report a missing plugin before looking for a device
+        return out(plugins.invoke(namespace, args, driver()))
+
+    if command == "status":
+        return out(driver().status())
+    if command == "helper":
+        usage = "helper status | install [--port n] | upgrade [--force] | start [--idle <minutes>] [--port n] | stop"
+        action = args[0] if args else "status"
+        spec = {"install": {"--port": "value"}, "upgrade": {"--force": "flag"}, "start": {"--idle": "value", "--port": "value"}}
+        if action not in ("status", "install", "upgrade", "start", "stop"):
+            raise CtlError(f"usage: {usage}")
+        options, positional = parse_options(args[1:], spec.get(action, {}), f"helper {action}")
+        if positional:
+            raise CtlError(f"usage: {usage}")
+        values = {
+            "port": _number(options.get("port"), "port"),
+            "idle_minutes": _number(options.get("idle"), "idle"),
+            "force": options.get("force", False),
+        }
+        takes = {"install": ["port"], "upgrade": ["force"], "start": ["idle_minutes", "port"]}
+        helper = driver().helper
+        return out(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
+    if command == "screen":
+        return out(driver().screen(_first(args)))
+    if command == "snapshot":
+        options, _ = parse_options(args, {"--text": "flag"}, command)
+        ui = driver().snapshot()
+        if not options.get("text"):
+            return out(ui.elements)
+        rows = []
+        for e in ui.elements:
+            d = describe_element(e)
+            label = json.dumps(e.text or e.desc, ensure_ascii=False)
+            flags = ",".join(d.get("flags", []))
+            rows.append(f"{d['ref']:<4} {e.id or '-':<28} {e.class_name:<18} {label} {flags}".rstrip())
+        return lines(rows)
+    if command == "find":
+        target = _required(" ".join(args), "find <target>")
+        return out(driver().snapshot().matches(target))
+    if command == "text":
+        return out(driver().ui().texts())
+    if command == "click":
+        target = _required(" ".join(args), "click <target>")
+        return out(driver().click(target))
+    if command == "type":
+        options, positional = parse_options(args, {"--append": "flag", "--submit": "flag", "--focused": "flag"}, command)
+        target = None
+        if not options.pop("focused", False):
+            target = _required(positional.pop(0) if positional else None, "type <target> <text>  |  type --focused <text>")
+        if not positional:
+            raise CtlError('type: no text given (pass "" to clear a field)')
+        return out(driver().type(target, " ".join(positional), **options))
+    if command == "press":
+        return out(driver().press(*args))
+    if command == "hide-keyboard":
+        return out(driver().hide_keyboard())
+    if command == "tap":
+        x, y = (args + [None, None])[:2]
+        return out(driver().tap(x, y))
+    if command == "swipe":
+        return out(driver().swipe(*args[:5]))
+    if command == "scroll":
+        options, positional = parse_options(args, {"--in": "value"}, command)
+        return out(driver().scroll(positional[0] if positional else "down", target=options.get("in")))
+    if command == "wait":
+        spec = {
+            "--text": "list", "--id": "list", "--fragment": "list", "--activity": "list",
+            "--gone": "flag", "--timeout": "value", "--interval": "value",
+        }  # fmt: skip
+        options, positional = parse_options(args, spec, command)
+        if positional:
+            raise CtlError(f"wait: unexpected argument '{positional[0]}' (use --text, --id, --fragment or --activity)")
+        options["timeout"] = _number(options.get("timeout"), "timeout", 30)
+        options["interval"] = _number(options.get("interval"), "interval", 300) / 1000
+        return out(driver().wait(**options))
+    if command == "screenshot":
+        return out(driver().screenshot(_first(args)))
+    if command == "logs":
+        if _first(args) == "mark":
+            return out({"mark": driver().log_mark()})
+        spec = {
+            "--tag": "list", "--grep": "value", "--since": "value", "--package": "value",
+            "--crash": "flag", "--limit": "value", "--text": "flag", "--wait": "value",
+        }  # fmt: skip
+        options, positional = parse_options(args, spec, command)
+        if positional:
+            raise CtlError(f"logs: unexpected argument '{positional[0]}'")
+        limit = _number(options.get("limit"), "limit", 500)
+        wait = _number(options.get("wait"), "wait", 0)
+        d = driver()
+        if wait:
+            time.sleep(wait / 1000)
+        result = d.logs(
+            tags=options.get("tag"),
+            grep=options.get("grep"),
+            since=options.get("since"),
+            package=options.get("package"),
+            crash=options.get("crash", False),
+            limit=limit,
+        )
+        return lines(result["lines"]) if options.get("text") else out(result)
+    if command == "app":
+        package = _required(_first(args), "app <package>")
+        return out(driver().app_info(package))
+    if command in ("launch", "stop"):
+        package = _required(_first(args), f"{command} <package>")
+        return out(getattr(driver(), command)(package))
+    if command == "restart":
+        package = _required(_first(args), "restart <package>")
+        d = driver()
+        d.stop(package)
+        return out(d.launch(package))
+    if command == "install":
+        apk = _required(_first(args), "install <apk>")
+        return out(driver().install(apk))
+    raise CtlError(f"Unknown command: {command} (see: android-session-ctl help)")
+
+
+def _message(err):
+    # A plain error says what it means; for others, such as KeyError, the kind is half of it.
+    if isinstance(err, CtlError) or type(err) in (Exception, ValueError, RuntimeError):
+        return str(err)
+    return f"{type(err).__name__}: {err}"
+
+
+def main(argv=None):
+    """Run one command and return its exit status."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")  # whatever the locale says
+    try:
+        try:
+            code = _run(sys.argv[1:] if argv is None else argv) or 0
+        except BrokenPipeError:
+            raise
+        except Exception as err:
+            out({"error": _message(err)})
+            if os.environ.get("ANDROID_SESSION_CTL_DEBUG"):
+                traceback.print_exc()
+            code = err.exit_code if isinstance(err, CtlError) else 1
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:  # the reader, such as `head`, has gone
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+    except KeyboardInterrupt:
+        return 130

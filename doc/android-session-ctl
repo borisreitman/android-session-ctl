@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Global wrapper for android-session-ctl: run it from any directory.
+#
+# First, in the repository:  python3 -m venv .venv && .venv/bin/pip install -e .
+# Install:  cp doc/android-session-ctl ~/bin/ && chmod +x ~/bin/android-session-ctl
+# Then set ROOT below if your clone is somewhere else. ~/bin must be on your PATH.
+#
+# It keeps your current directory, so relative paths such as
+# `android-session-ctl screenshot shot.png` land where you are.
+# The virtual environment does not need to be activated.
+set -euo pipefail
+
+ROOT="/Users/boris/work/android-session-ctl"   # <-- path to the repo
+BIN="$ROOT/.venv/bin/android-session-ctl"
+
+if [ ! -x "$BIN" ]; then
+    echo "android-session-ctl: $BIN not found. In $ROOT run:" >&2
+    echo "  python3 -m venv .venv && .venv/bin/pip install -e ." >&2
+    exit 1
+fi
+
+exec "$BIN" "$@"

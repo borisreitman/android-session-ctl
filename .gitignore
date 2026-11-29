@@ -1,0 +1,17 @@
+.DS_Store
+/tmp/
+*.png
+.env
+notes.txt
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+
+# sample app build output
+sample-app/.gradle/
+sample-app/.kotlin/
+sample-app/build/
+sample-app/app/build/
+sample-app/local.properties
