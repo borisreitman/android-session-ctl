@@ -85,8 +85,7 @@ class AppSession:
         return self.driver.stop(self.package)
 
     def restart(self):
-        self.stop()
-        return self.launch()
+        return self.driver.restart(self.package)
 
     # its insides (private files need a debuggable build)
     def log_mark(self):

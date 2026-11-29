@@ -1,7 +1,8 @@
 """The computer's side of the resident helper (helper/Helper.java): building it, starting and stopping it, and
-asking it things. It is disposable: whenever it cannot be used, the caller carries on with plain adb.
+asking it things. The tool does not work without it: when it cannot be used, the command fails and says why.
 
-It is used once `helper install` or `helper start` has been run here, and until `helper stop`.
+It has to be installed on the phone (`helper install`). Commands then start it as needed, except between
+`helper stop` and `helper start`.
 
 Timeouts are in seconds here; those inside a request to the helper are in milliseconds.
 """
@@ -35,10 +36,11 @@ JAR = f"{DIR}/helper.jar"
 SOCKET = "localabstract:android-session-ctl-helper"
 HELPER_KEY = f"{DIR}/helper.pub"  # new at each start, readable and writable by the shell user alone
 UNSIGNED = 'static final String CLI_KEY = "";'  # the line of the source that takes this computer's key
-PORT = 8767  # on this computer; the browser and Windows tools have 8765 and 8766
+PORT = 8767  # the default, on this computer; the browser and Windows tools have 8765 and 8766
+PORTS = 20  # how many, from a phone's port on, are tried for one that is free
 PROCESS = "asc_helper"
 IDLE_MINUTES = 10
-RETRY_AFTER_MS = 60000  # before trying again to start a helper that would not
+INSTALL = "Run `android-session-ctl helper install`."
 
 # set-text answers meaning "not this way", with nothing changed on the phone
 NOT_SET = {"no-focus", "other-focus", "not-editable", "password", "unsupported"}
@@ -200,6 +202,12 @@ def exchange(port, private_key, helper_key, request, timeout):
         raise ExchangeError(f"bad answer: {err!r}", sent) from None
 
 
+class Unanswered(CtlError):
+    def __init__(self, message, sent):
+        super().__init__(message)
+        self.sent = sent  # whether the request had gone, and so may have been acted on
+
+
 class Helper:
     def __init__(self, device, cache_dir=None, key_dir=None, build=build_jar, send=exchange, warn=None, start_timeout=10):
         self.device = device
@@ -211,7 +219,7 @@ class Helper:
         self.start_timeout = start_timeout
         self.link = None  # (port, helper_key) once a helper has answered
         self._own_key = None
-        self.connected = None  # the outcome of the one attempt to connect, in this command
+        self.ready = False  # whether it has answered, and not been given up on since
 
     def key(self):
         self._own_key = self._own_key or computer_key(self.key_dir)
@@ -256,29 +264,53 @@ class Helper:
         self.device.shell(f"p=$(pidof {PROCESS}) && kill -9 $p; true")
 
     def port(self):
-        """The port on this computer for this phone: the same one every time."""
+        """The port on this computer for this phone: the one it had last, at first the default."""
         return self.load().get("port") or PORT
 
     def forwards(self):
         lines = (line.split() for line in self.device.adb(["forward", "--list"]).split("\n"))
         return [dict(zip(("serial", "local", "remote"), fields)) for fields in lines if len(fields) == 3]
 
-    def forward(self):
-        """Asked each time: a forward is gone after a reconnect."""
-        port = self.port()
-        held = next((f for f in self.forwards() if f["local"] == f"tcp:{port}"), None)
-        if not held:
-            self.device.adb(["forward", "--no-rebind", f"tcp:{port}", SOCKET])
-        elif held["serial"] != self.device.serial or held["remote"] != SOCKET:
-            raise CtlError(
-                f"port {port} on this computer already forwards to {held['remote']} on {held['serial']}; "
-                "use `helper start --port <number>`"
-            )
-        return port
+    def claim(self, port):
+        """Have this port on this computer lead to this phone's helper, or raise CtlError if it is taken."""
+        local = f"tcp:{port}"
 
-    def unforward(self):
+        def held():
+            return next((f for f in self.forwards() if f["local"] == local), None)
+
+        def ours(forward):
+            return bool(forward) and forward["serial"] == self.device.serial and forward["remote"] == SOCKET
+
+        holder = held()
+        if ours(holder):
+            return
+        if holder:
+            raise CtlError(f"port {port} on this computer already forwards to {holder['remote']} on {holder['serial']}")
+        try:
+            self.device.adb(["forward", "--no-rebind", local, SOCKET])
+        except CtlError:
+            if not ours(held()):  # else another command for this phone made it just now
+                raise
+
+    def forward(self):
+        """The port that leads to this phone's helper: its own, or if that is taken, by another phone say, the next
+        free one, which is then remembered. Asked each time: a forward is gone after a reconnect."""
+        first = self.port()
+        last = min(first + PORTS, 65536) - 1
+        for port in range(first, last + 1):
+            try:
+                self.claim(port)
+            except CtlError as err:
+                failure = err
+                continue
+            if port != self.load().get("port"):
+                self.save(port=port)
+            return port
+        raise CtlError(f"No port from {first} to {last} could be forwarded to the helper: {failure}")
+
+    def unforward(self, keep=None):
         for f in self.forwards():
-            if f["serial"] == self.device.serial and f["remote"] == SOCKET:
+            if f["serial"] == self.device.serial and f["remote"] == SOCKET and f["local"] != f"tcp:{keep}":
                 self.device.adb(["forward", "--remove", f["local"]])
 
     def attach(self):
@@ -344,6 +376,8 @@ class Helper:
             if answer:
                 return answer
             self.kill()  # hung
+        if not self.device.shell(f"[ -f {JAR} ] && echo yes || true").strip():
+            raise CtlError(f"The helper is not installed on this phone. {INSTALL}")
         return self.spawn()
 
     def check_version(self, answer):
@@ -355,78 +389,57 @@ class Helper:
             self.warn(f"the helper on the phone is {age} (version {version}, expected {expected}); run `helper upgrade{force}`")
 
     # ---- for the driver ------------------------------------------------------
-    # Each returns None when there is no helper to ask, and the driver then does without.
+    # Each starts the helper if need be, and raises CtlError when it cannot be used.
 
-    def available(self):
-        """Whether the helper can be used. Starts it if it is wanted and not answering."""
-        if self.connected is None:
-            self.connected = self._connect()
-        return self.connected
-
-    def _connect(self):
-        state = self.load()
-        failed_at = state.get("failedAt")
-        if not state.get("enabled") or (failed_at and time.time() * 1000 - failed_at < RETRY_AFTER_MS):
-            return False
-        try:
-            self.check_version(self.ensure())
-            if failed_at:
-                self.save(failedAt=None)
-            return True
-        except Exception as err:
-            self.warn(f"doing without the helper for now: {err}")
-            self.save(failedAt=int(time.time() * 1000))
-            self.kill()
-            return False
+    def require(self):
+        """Make sure there is a helper that answers, starting it if it is down."""
+        if self.ready:
+            return
+        if self.load().get("stopped"):
+            raise CtlError("The helper is stopped, and the tool does not work without it. Run `android-session-ctl helper start`.")
+        self.check_version(self.ensure())
+        self.ready = True
 
     def retire(self):
-        """Give up on the helper for the rest of this command. A hung one would block `uiautomator dump`."""
-        self.connected = False
+        """End a helper that cannot be used, so that it lets go of UI Automation. The next request starts another."""
+        self.ready = False
         self.kill()
 
     def ask(self, op, params, timeout, repeatable=False):
-        """One request, or None when there is no helper to ask. If it has gone (idle exit, a restart of the phone)
-        or hangs, it is started again and asked once more. A request that had been sent is repeated only if
-        `repeatable`, since it may have been acted on."""
+        """One request. If the helper has gone (idle exit, a restart of the phone) or hangs, it is started again and
+        asked once more. A request that had been sent is repeated only if `repeatable`, since it may have been
+        acted on."""
         for attempt in (0, 1):
-            if not self.available():
-                return None
+            self.require()
             try:
                 return self.request(self.link, {**params, "op": op}, timeout)
             except Exception as err:
-                if attempt == 0 and (repeatable or not getattr(err, "sent", False)):
-                    self.connected = None  # look again, starting it if need be
+                sent = getattr(err, "sent", False)
+                if attempt == 0 and (repeatable or not sent):
+                    self.ready = False  # look again, starting it if need be
                     continue
                 self.retire()
-                raise CtlError(f"The helper did not answer {op}: {err}") from None
+                raise Unanswered(f"The helper did not answer {op}: {err}", sent) from None
 
     def dump(self, quiet=500, timeout=3000):
         """{"xml", "id", "seq", "idle"}: the screen once no UI event has come for `quiet` ms."""
         why = None
         for _ in range(2):
-            try:
-                answer = self.ask("dump", {"quiet": quiet, "timeout": timeout}, timeout / 1000 + 5, repeatable=True)
-            except CtlError as err:
-                self.warn(f"{err}; using uiautomator")
-                return None
-            if not answer:
-                return None
+            answer = self.ask("dump", {"quiet": quiet, "timeout": timeout}, timeout / 1000 + 5, repeatable=True)
             if answer.get("ok") and "<hierarchy" in (answer.get("xml") or ""):
                 return answer
             why = answer.get("error")
-        self.warn(f"the helper could not read the screen ({why}); using uiautomator")
         self.retire()
-        return None
+        raise CtlError(f"The helper could not read the screen: {why}")
 
     def tap(self, dump, point):
         """True if tapped; False, with nothing done, if the screen under the point is not as it was in that dump."""
         try:
             answer = self.ask("tap", {"dump": dump, "x": point[0], "y": point[1]}, 10)
-        except CtlError as err:
-            # Not to be repeated another way: it may have gone through.
+        except Unanswered as err:
+            if not err.sent:
+                raise
             raise CtlError(f"{err}. The tap may or may not have happened; look before trying again.") from None
-        if not answer:
-            return None
         if answer.get("ok"):
             return True
         if answer.get("code") in ("changed", "no-root"):
@@ -437,10 +450,10 @@ class Helper:
         """{"ok": True}, or {"ok": False, "reason"} with the field untouched."""
         try:
             answer = self.ask("set-text", field, 10)
-        except CtlError as err:
+        except Unanswered as err:
+            if not err.sent:
+                raise
             raise CtlError(f"{err}. The text may or may not have been set; look before trying again.") from None
-        if not answer:
-            return None
         if answer.get("ok"):
             return {"ok": True}
         if answer.get("code") in NOT_SET:
@@ -448,13 +461,13 @@ class Helper:
         raise CtlError(f"Setting the text failed: {answer.get('error')}")
 
     def changed(self, after, timeout_ms):
-        """Wait for a UI event after the one numbered `after`."""
+        """Wait for a UI event after the one numbered `after`. None if that could not be asked."""
         try:
             answer = self.ask("changed", {"after": after, "timeout": timeout_ms}, timeout_ms / 1000 + 3, repeatable=True)
         except CtlError as err:
             self.warn(str(err))
             return None
-        return answer["changed"] if answer and answer.get("ok") else None
+        return answer["changed"] if answer.get("ok") else None
 
     # ---- the `helper` command ----------------------------------------------------
 
@@ -480,7 +493,7 @@ class Helper:
             "running": bool(answer),
             **({"notAnswering": True} if pid and not answer else {}),
             **({"pid": answer.get("pid"), "runningVersion": running, "seconds": answer.get("seconds")} if answer else {}),
-            "usedByCommands": bool(self.load().get("enabled")),
+            "stopped": bool(self.load().get("stopped")),
             "idleMinutes": self.load().get("idleMinutes") or IDLE_MINUTES,
             "port": self.port(),
         }
@@ -490,25 +503,20 @@ class Helper:
         self.kill()
         self.device.shell(f"mkdir -p {DIR} && chmod 700 {DIR}")
         self.device.adb(["push", str(jar), JAR], timeout=60)
-        self.save(enabled=True, failedAt=None)
+        self.save(stopped=False)
         answer = self.spawn()
         self.check_version(answer)
         return answer
 
     def use_port(self, port=None):
-        """Keep a port chosen for this phone, dropping the forward on the old one."""
+        """Move this phone to a chosen port. One that is taken is refused."""
         if port is None or port == self.port():
             return
         if not (isinstance(port, int) and 1024 <= port <= 65535):
             raise CtlError("--port takes a number from 1024 to 65535")
-        before = self.port()
-        self.unforward()
+        self.claim(port)
+        self.unforward(keep=port)
         self.save(port=port)
-        try:
-            self.forward()
-        except CtlError:
-            self.save(port=before)  # one that cannot be had is not kept
-            raise
 
     def install(self, port=None):
         """The first copy onto a phone, or again when none answers there."""
@@ -522,7 +530,7 @@ class Helper:
         """Replace an older helper, or one built for another computer; with `force`, whatever is there."""
         installed = self.installed()
         if not installed:
-            raise CtlError("The helper is not installed on this phone. Run `helper install`.")
+            raise CtlError(f"The helper is not installed on this phone. {INSTALL}")
         expected = expected_version()
         version = installed["version"]
         if not force and version == expected and installed["key"] == self.key().public_key:
@@ -537,12 +545,12 @@ class Helper:
             raise CtlError("--idle takes a whole number of minutes, at least 1")
         installed = self.installed()
         if not installed:
-            raise CtlError("The helper is not installed on this phone. Run `helper install`.")
+            raise CtlError(f"The helper is not installed on this phone. {INSTALL}")
         if installed["key"] != self.key().public_key:
             raise CtlError("The helper on this phone was built for another computer's key. Run `helper upgrade`.")
         self.use_port(port)
         restart = idle_minutes is not None
-        self.save(enabled=True, failedAt=None, **({"idleMinutes": idle_minutes} if restart else {}))
+        self.save(stopped=False, **({"idleMinutes": idle_minutes} if restart else {}))
         if restart:
             self.kill()  # the limit is given at start
         answer = self.ensure()
@@ -550,8 +558,8 @@ class Helper:
         return {"running": True, "pid": answer.get("pid"), "version": answer["version"]}
 
     def stop(self):
-        """Stop it and leave it stopped: commands do not start it again until `helper start`."""
-        self.save(enabled=False)
+        """Stop it and leave it stopped: until `helper start`, commands neither start it nor work."""
+        self.save(stopped=True)
         running = bool(self.pid())
         if running:
             try:

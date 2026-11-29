@@ -42,10 +42,11 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
   android-session-ctl launch | stop | restart <package>
   android-session-ctl install <apk>               replaces the app and keeps its data
   android-session-ctl helper status | install | upgrade [--force] | start [--idle <minutes>] | stop
-        a program that stays on the phone, so that looking at the screen is quicker and `type` takes
-        any characters. Optional. Once installed or started, commands use it, and start it again if it
-        is down (it exits after 10 idle minutes), until `helper stop`. Stop it before UI Automator
-        tests or Appium. It is reached on port 8767 here; `install` and `start` take --port <number>.
+        a program that stays on the phone and looks at the screen, taps and sets text. Required: run
+        `helper install` once for each phone. Commands start it if it is down (it exits after 10 idle
+        minutes). Stop it before UI Automator tests or Appium; until `helper start`, commands then fail.
+        It is reached on port 8767 here, or for another phone the next free one; `install` and `start`
+        take --port <number> to choose.
   android-session-ctl plugin.<name> [method] [args...]
   android-session-ctl plugin-list
   android-session-ctl plugin-path [list | add <dir> | remove <dir>]
@@ -62,6 +63,9 @@ Options, anywhere before a "--":
                                 also $ANDROID_SESSION_CTL_PLUGINS)
   --app <application id>        run a plugin against this build of its app, this once
   --yes                         do what a plugin guards (erase data, buy, link a device, ...)
+
+Commands that look at or touch the screen fail at once if the phone is locked or its screen is off.
+`status` says which; `press wake` turns the screen on.
 
 Output is JSON on stdout; errors are {"error": ...} with a non-zero exit status."""
 
@@ -196,9 +200,14 @@ def _run(argv):
     if is_plugin and (not args or args[0] == "help"):
         return out(plugins.invoke(namespace, ["help"], None))
 
-    def driver():
+    def connected():
         device = connect(wanted=options_for_all["device"])
-        return Driver(device, yes=options_for_all["yes"], guards_for=plugins.guards_for, helper=Helper(device))
+        return Driver(device, Helper(device), yes=options_for_all["yes"], guards_for=plugins.guards_for)
+
+    def driver():
+        d = connected()
+        d.helper.require()  # no command drives a phone without it
+        return d
 
     if is_plugin:
         plugins.load(namespace)  # report a missing plugin before looking for a device
@@ -221,7 +230,7 @@ def _run(argv):
             "force": options.get("force", False),
         }
         takes = {"install": ["port"], "upgrade": ["force"], "start": ["idle_minutes", "port"]}
-        helper = driver().helper
+        helper = connected().helper
         return out(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
     if command == "screen":
         return out(driver().screen(_first(args)))
@@ -310,9 +319,7 @@ def _run(argv):
         return out(getattr(driver(), command)(package))
     if command == "restart":
         package = _required(_first(args), "restart <package>")
-        d = driver()
-        d.stop(package)
-        return out(d.launch(package))
+        return out(driver().restart(package))
     if command == "install":
         apk = _required(_first(args), "install <apk>")
         return out(driver().install(apk))

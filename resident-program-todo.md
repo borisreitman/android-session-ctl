@@ -46,10 +46,12 @@ It knows nothing about any app. Screens, state and guards stay in the plugins.
 
 ## Keeping it running
 
-- Used by commands after `helper install` or `start` on this computer, until `helper stop`.
+- Required: no command drives a phone without it, and there is no fallback to `uiautomator`. `helper install` once for
+  each phone; after `helper stop`, commands fail until `helper start`.
+- Port 8767 on the computer, or for another phone the next free one.
 - Exits after 10 idle minutes (`start --idle`). The next command, or one that loses it half way, starts it again.
 - A tap or text entry that was sent but not answered is not repeated.
-- If it cannot be used, it is killed and `uiautomator dump` is used. After a failed start, no retry for a minute.
+- One that does not answer is killed, and the next request starts another.
 - Copying or replacing it stays explicit (`install`, `upgrade`). A command warns when the version differs.
 - It does not survive a reboot.
 
@@ -59,7 +61,7 @@ Decided during the build, in place of the per-start token first planned:
 
 - Ed25519 signatures both ways. The computer's private key stays on the computer; the public half is built into the
   helper. The helper makes its own pair at each start and puts the public half where only `shell` can read it.
-- Fixed socket name on the phone and fixed port on the computer.
+- Fixed socket name on the phone; on the computer, port 8767 or the next free one.
 - The phone's socket accepts only the `shell` and root users.
 - It connects without suspending accessibility services such as TalkBack (flag set; not tried with TalkBack on).
 - A phone's helper obeys one computer; another one has to run `helper upgrade`.
@@ -102,7 +104,7 @@ With earlier builds only (before signing; the operations themselves have not cha
        debugging off, reboot, an emulator.
 5. [ ] Coexistence with UI Automator tests and Appium. Only `uiautomator dump` tried.
 6. [x] Protocol, with the peer check and authentication.
-7. [x] CLI commands; `Driver.ui()` uses it, with the fallback. Existing plugins need no changes.
+7. [x] CLI commands; `Driver.ui()` uses it. The fallback was later removed. Existing plugins need no changes.
 8. [ ] Repeat the text entry tests and the timings with the final build (keep it short: the phone keeps locking).
 9. [ ] Try other Android versions. Ed25519 may be missing before Android 13.
 10. [ ] If wanted: list the windows; let plugins wait on UI events.

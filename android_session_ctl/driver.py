@@ -20,6 +20,10 @@ _PACKAGE_RE = re.compile(r"[A-Za-z]\w*(\.[A-Za-z]\w*)+", re.A)
 _NAME_RE = re.compile(r"[\w.-]+", re.A)
 
 
+class Locked(CtlError):
+    """The phone is locked, or its screen is off: waiting would not help."""
+
+
 def check_package(package):
     if not package or not _PACKAGE_RE.fullmatch(package):
         raise CtlError(f"Not a package name: {package or '(none)'}")
@@ -127,12 +131,12 @@ def _listed(value):
 
 
 class Driver:
-    def __init__(self, device, yes=False, guards_for=None, cache_dir=None, helper=None):
+    def __init__(self, device, helper, yes=False, guards_for=None, cache_dir=None):
         """
         device      from connect()
+        helper      the resident helper (helper.py), which looks at the screen, taps and sets text
         yes         allow actions that a plugin guards
         guards_for  (package) -> [{"id"?, "text"?, "fragment"?, "reason"?}]
-        helper      the resident helper (helper.py), if it may be used
         """
         self.device = device
         self.helper = helper
@@ -155,6 +159,16 @@ class Driver:
         if not (slash and activity):
             return {"package": None, "window": m[1]}
         return {"package": package, "window": package + activity if activity.startswith(".") else activity}
+
+    def require_unlocked(self):
+        """Fail at once if the screen cannot be looked at or touched, rather than time out later."""
+        out = self.shell(
+            "dumpsys power | grep -m1 -E 'mWakefulness=' || echo; dumpsys window | grep -m1 isKeyguardShowing || echo"
+        )
+        if "isKeyguardShowing=true" in out:
+            raise Locked("The phone is locked. Unlock it by hand, then run the command again.")
+        if "mWakefulness=" in out and "mWakefulness=Awake" not in out:
+            raise Locked("The phone's screen is off. Wake it (`press wake`) and unlock it, then run the command again.")
 
     def require_front(self, only):
         """Fail unless keys and gestures would go to one of these packages."""
@@ -189,6 +203,7 @@ class Driver:
 
     def screen(self, package=None):
         """The foreground app's live fragments; with a package, that app's, in front or not."""
+        self.require_unlocked()
         with ThreadPoolExecutor(max_workers=1) as pool:  # both at once
             dumping = pool.submit(self.shell, "dumpsys activity top")
             focus = self.focus()
@@ -206,27 +221,13 @@ class Driver:
         }
 
     def ui(self, quiet_ms=None):
-        """The elements on screen. `quiet_ms` is for the helper alone: how long without a UI event it waits for
-        first. `uiautomator dump` always waits its own second."""
-        held = self.helper.dump(**({} if quiet_ms is None else {"quiet": quiet_ms})) if self.helper else None
-        if held:
-            ui = Snapshot.from_xml(held["xml"])
-            ui.dump = held["id"]
-            ui.seq = held["seq"]
-            return ui
-        last = ""
-        for _ in range(3):
-            try:
-                out = self.device.exec_out("uiautomator dump /dev/tty")
-                if "<hierarchy" in out:
-                    return Snapshot.from_xml(out)
-                last = out.strip()
-            except CtlError as err:
-                last = str(err)
-            time.sleep(0.3)  # usually: the screen was animating
-        raise CtlError(
-            f"UI dump failed (is the screen animating, or another UI Automation tool, or a helper started elsewhere, running?): {last[:200]}"
-        )
+        """The elements on screen. `quiet_ms` is how long without a UI event the helper waits for first."""
+        self.require_unlocked()
+        held = self.helper.dump(**({} if quiet_ms is None else {"quiet": quiet_ms}))
+        ui = Snapshot.from_xml(held["xml"])
+        ui.dump = held["id"]
+        ui.seq = held["seq"]
+        return ui
 
     def keyboard(self):
         return parse_keyboard(
@@ -238,6 +239,7 @@ class Driver:
 
     def hide_keyboard(self, only=None):
         """Close the keyboard if it is up. (A blind Back would leave the screen when it is not.)"""
+        self.require_unlocked()
         if not self.keyboard()["shown"]:
             return {"hidden": False}
         self.require_front(only)
@@ -325,15 +327,15 @@ class Driver:
         return ui, element
 
     def touch(self, look):
-        """Tap where `look` says, as (ui, element, point), after the checks it makes. With the helper, the tap
-        happens only if the screen under the point is still as those checks saw it; otherwise look again."""
+        """Tap where `look` says, as (ui, element, point), after the checks it makes. The tap happens only if the
+        screen under the point is still as those checks saw it; otherwise look again. With no `ui`, nothing was
+        checked, and the tap is a plain one."""
         for _ in range(3):
             ui, element, point = look()
-            tapped = self.helper.tap(ui.dump, point) if ui is not None and ui.dump else None
-            if tapped:
-                return element, point
-            if tapped is None:
+            if ui is None:
                 self.shell(f"input tap {point[0]} {point[1]}")
+                return element, point
+            if self.helper.tap(ui.dump, point):
                 return element, point
             time.sleep(0.2)
         raise CtlError("Not tapped: the screen kept changing under that point")
@@ -343,6 +345,7 @@ class Driver:
         if not all(math.isfinite(n) and n >= 0 for n in numbers):
             raise CtlError("tap needs two coordinates")
         point = [_whole(n) for n in numbers]
+        self.require_unlocked()
 
         def look():
             if self.yes:
@@ -366,6 +369,8 @@ class Driver:
         if not keys:
             raise CtlError("press needs a key")
         codes = [key_code(k) for k in keys]
+        if not set(codes) <= {"KEYCODE_WAKEUP", "KEYCODE_SLEEP"}:  # the power of the screen can always be changed
+            self.require_unlocked()
         self.require_front(only)
         self.shell(f"input keyevent {' '.join(codes)}")
         return {"pressed": codes}
@@ -380,10 +385,11 @@ class Driver:
 
     def type(self, target, text, append=False, submit=False, only=None):
         """Type into a field (replacing its contents unless `append`), or into the focused one when target is None.
-        The helper, if there is one, sets a named field's text directly, in any characters."""
-        direct = target is not None and bool(self.helper and self.helper.available())
+        The helper sets a named field's text directly, in any characters."""
+        direct = target is not None
         if not direct:
             input_text_chunks(text)  # fail before touching anything
+            self.require_unlocked()
         field = None
         if target is not None:
 
@@ -433,6 +439,7 @@ class Driver:
         numbers = [_number(v) for v in (x1, y1, x2, y2, ms)]
         if not all(math.isfinite(n) and n >= 0 for n in numbers):
             raise CtlError("swipe needs x1 y1 x2 y2 [milliseconds]")
+        self.require_unlocked()
         self.shell(f"input swipe {' '.join(str(_whole(n)) for n in numbers)}")
         return {"swiped": [int(n) if n.is_integer() else n for n in numbers]}
 
@@ -469,8 +476,8 @@ class Driver:
     # ---- waiting -------------------------------------------------------------
 
     def wait_for(self, fn, timeout=30, interval=0.3, what="condition", pause=None):
-        """Poll until `fn` returns something truthy; its errors count as "not yet". `pause`, given the seconds
-        left, replaces the sleep between tries."""
+        """Poll until `fn` returns something truthy; its errors count as "not yet", except that the phone is
+        locked. `pause`, given the seconds left, replaces the sleep between tries."""
         end = time.monotonic() + timeout
         while True:
             try:
@@ -478,10 +485,13 @@ class Driver:
                 if value:
                     return value
                 last = None
+            except Locked:
+                raise
             except Exception as err:
                 last = str(err)
             left = end - time.monotonic()
             if left <= 0:
+                self.require_unlocked()  # say so, if that is why
                 detail = f" (last error: {last})" if last else ""
                 raise CtlError(f"Timed out after {timeout:g} s waiting for {what}{detail}", exit_code=124)
             if pause:
@@ -504,7 +514,7 @@ class Driver:
         ) + (" to be gone" if gone else "")
         start = time.monotonic()
         # Waiting on the screen alone, the helper can say when it changes instead of our looking every so often.
-        watch = bool(self.helper) and not needs_screen
+        watch = not needs_screen
         seq = None
 
         def pause(left):
@@ -573,6 +583,7 @@ class Driver:
         return {"total": len(lines), "lines": lines[-int(limit) :]}
 
     def screenshot(self, path=None):
+        self.require_unlocked()
         path = path or f"screenshot-{int(time.time() * 1000)}.png"
         png = self.device.exec_out("screencap -p", binary=True)
         if png[1:4] != b"PNG":
@@ -613,21 +624,29 @@ class Driver:
 
     def launch(self, package, timeout=15):
         check_package(package)
+        self.require_unlocked()
         out = self.shell(f"cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {package}")
         component = out.strip().split("\n")[-1]
         if not component.startswith(f"{package}/"):
             raise CtlError(f"{package} is not installed or has no launcher activity")
         self.shell(f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {quote(component)}")
-        self.wait_for(
-            lambda: self.focus()["package"] == package,
-            timeout=timeout,
-            what=f"{package} to come to the front (is the phone locked?)",
-        )
+
+        def in_front():
+            self.require_unlocked()
+            return self.focus()["package"] == package
+
+        self.wait_for(in_front, timeout=timeout, what=f"{package} to come to the front")
         return {"launched": component}
 
     def stop(self, package):
         self.shell(f"am force-stop {check_package(package)}")
         return {"stopped": package}
+
+    def restart(self, package):
+        check_package(package)
+        self.require_unlocked()  # before the app is stopped
+        self.stop(package)
+        return self.launch(package)
 
     def install(self, apk):
         """Replaces the app and keeps its data. Never uninstalls."""

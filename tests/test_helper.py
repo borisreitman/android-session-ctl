@@ -124,8 +124,8 @@ class FakePhone:
 
     serial = "TEST"
 
-    def __init__(self, running=False, starts=True):
-        self.running, self.starts = running, starts
+    def __init__(self, running=False, starts=True, installed=True):
+        self.running, self.starts, self.installed = running, starts, installed
         self.spawned = self.killed = 0
         self.forwards = []
 
@@ -138,6 +138,8 @@ class FakePhone:
         if "nohup" in command:
             self.spawned += 1
             self.running = self.starts
+        if command.endswith("echo yes || true"):
+            return "yes\n" if self.installed else ""
         if "helper.pub" in command:
             return "key-of-the-helper\n" if self.running else ""
         return ""
@@ -159,7 +161,7 @@ class Refusal(Exception):
         self.sent = sent
 
 
-def client(case, enabled=True, fail=(), **options):
+def client(case, stopped=False, fail=(), **options):
     state = FakePhone(**options)
     asked = []
     warnings = []
@@ -178,17 +180,20 @@ def client(case, enabled=True, fail=(), **options):
     helper = Helper(
         state, cache_dir=temp(case, "cache"), key_dir=temp(case, "key"), send=send, start_timeout=0, warn=warnings.append
     )
-    if enabled:
-        helper.save(enabled=True)
+    if stopped:
+        helper.save(stopped=True)
     return helper, state, asked, warnings
 
 
 class Client(unittest.TestCase):
-    def test_one_never_wanted_or_stopped_is_left_alone(self):
-        helper, state, _, _ = client(self, enabled=False)
-        self.assertIsNone(helper.dump())
-        self.assertIsNone(helper.tap("1", [1, 1]))
-        self.assertEqual((state.spawned, state.forwards), (0, []))
+    def test_one_stopped_or_not_installed_is_an_error_and_nothing_is_started(self):
+        for options, why in (({"stopped": True}, "helper is stopped"), ({"installed": False}, "not installed")):
+            helper, state, asked, _ = client(self, **options)
+            for request in (helper.require, helper.dump, lambda: helper.tap("1", [1, 1])):
+                with self.assertRaisesRegex(CtlError, why) as caught:
+                    request()
+                self.assertNotIn("may or may not", str(caught.exception))
+            self.assertEqual((state.spawned, asked), (0, []))
 
     def test_one_that_is_down_is_started_on_the_same_port_each_time(self):
         helper, state, asked, _ = client(self)
@@ -199,20 +204,27 @@ class Client(unittest.TestCase):
         self.assertTrue(helper.dump())
         self.assertEqual(state.spawned, 2)
 
-    def test_one_that_will_not_start_is_done_without_and_not_tried_again_at_once(self):
-        helper, state, _, warnings = client(self, starts=False)
-        self.assertIsNone(helper.dump())
-        self.assertIn("doing without the helper", warnings[0])
-        helper.connected = None  # as the next command would be
-        self.assertIsNone(helper.dump())
-        self.assertEqual(state.spawned, 1)
+    def test_one_that_will_not_start_is_an_error(self):
+        helper, state, _, _ = client(self, starts=False)
+        with self.assertRaisesRegex(CtlError, "did not start"):
+            helper.dump()
+        with self.assertRaisesRegex(CtlError, "did not start"):
+            helper.dump()
+        self.assertEqual(state.spawned, 2, "each time it is tried again")
+
+    def test_one_given_up_on_is_started_again_by_the_next_request(self):
+        helper, state, asked, _ = client(self, running=True, fail=[True])
+        with self.assertRaises(CtlError):
+            helper.tap("1", [1, 1])
+        self.assertTrue(helper.dump())
+        self.assertEqual((state.spawned, asked), (1, ["tap", "dump"]))
 
     def test_a_tap_that_had_been_sent_is_not_sent_again_one_that_had_not_is(self):
         helper, state, asked, _ = client(self, running=True, fail=[True])
         with self.assertRaisesRegex(CtlError, "may or may not have happened"):
             helper.tap("1", [1, 1])
         self.assertEqual(asked, ["tap"])
-        self.assertFalse(state.running, "ended, so that uiautomator can be used")
+        self.assertFalse(state.running, "ended, so that it lets go of UI Automation")
 
         helper, _, asked, _ = client(self, running=True, fail=[False])
         self.assertTrue(helper.tap("1", [1, 1]))
@@ -221,7 +233,17 @@ class Client(unittest.TestCase):
         helper, _, _, _ = client(self, running=True, fail=[True])
         self.assertTrue(helper.dump(), "looking again does no harm")
 
-    def test_a_port_that_is_taken_is_refused_and_not_kept(self):
+    def test_a_second_phone_takes_the_next_free_port_and_keeps_it(self):
+        helper, state, _, _ = client(self, running=True)
+        state.forwards.append(f"OTHER tcp:{PORT} localabstract:android-session-ctl-helper")
+        self.assertTrue(helper.dump())
+        self.assertEqual(helper.port(), PORT + 1)
+        state.forwards.clear()  # the other phone has gone
+        helper.ready = False  # as the next command would be
+        self.assertTrue(helper.dump())
+        self.assertEqual(state.forwards, [f"TEST tcp:{PORT + 1} localabstract:android-session-ctl-helper"])
+
+    def test_a_chosen_port_that_is_taken_is_refused_and_not_kept(self):
         helper, state, _, _ = client(self, running=True)
         state.forwards.append("OTHER tcp:9000 localabstract:android-session-ctl-helper")
         with self.assertRaisesRegex(CtlError, "already forwards"):
@@ -239,7 +261,7 @@ class Client(unittest.TestCase):
         )
         self.addCleanup(stand_in.close)
         state.forwards.append(f"TEST tcp:{stand_in.port} localabstract:android-session-ctl-helper")
-        helper.save(enabled=True, port=stand_in.port, helperKey=stand_in.helper_key)
+        helper.save(port=stand_in.port, helperKey=stand_in.helper_key)
         self.assertEqual(helper.dump()["seq"], 2)
         self.assertEqual([r["op"] for r in stand_in.requests], ["ping", "dump"])
 
@@ -251,7 +273,7 @@ def screen_xml(text=""):
     )
 
 
-def driven(case, taps=(True,), set_answer={"ok": True}, available=True):
+def driven(case, taps=(True,), set_answer={"ok": True}):
     """A driver with a stand-in helper; `taps` are its answers to tap, in turn."""
     log = []
     answers = list(taps)
@@ -268,16 +290,8 @@ def driven(case, taps=(True,), set_answer={"ok": True}, available=True):
                 text = command.removeprefix("input text ")
             return ""
 
-        def exec_out(self, command, **options):
-            return screen_xml(text)
-
     class StandInHelper:
-        def available(self):
-            return available
-
         def dump(self, **options):
-            if not available:
-                return None
             log.append(f"dump {options}")
             return {"xml": screen_xml(text), "id": "7", "seq": 3}
 
@@ -298,7 +312,7 @@ def driven(case, taps=(True,), set_answer={"ok": True}, available=True):
             text = "done"
             return True
 
-    return Driver(Device(), helper=StandInHelper(), cache_dir=temp(case, "cache")), log
+    return Driver(Device(), StandInHelper(), cache_dir=temp(case, "cache")), log
 
 
 class DriverWithHelper(unittest.TestCase):
@@ -312,11 +326,7 @@ class DriverWithHelper(unittest.TestCase):
             d.click("field")
         self.assertFalse([line for line in log if line.startswith("input")])
 
-        d, log = driven(self, taps=[None])
-        d.click("field")
-        self.assertIn("input tap 50 50", log)
-
-    def test_the_helper_sets_any_text_without_it_or_if_it_cannot_keys_are_used(self):
+    def test_the_helper_sets_any_text_and_where_it_cannot_keys_are_used(self):
         d, log = driven(self)
         self.assertTrue(d.type("field", "café 😀")["verified"])
         self.assertFalse([line for line in log if line.startswith(("input text", "input key"))])
@@ -327,11 +337,6 @@ class DriverWithHelper(unittest.TestCase):
         self.assertIn("input text plain", log)
         with self.assertRaisesRegex(CtlError, "not editable.*ASCII"):
             driven(self, set_answer=refused)[0].type("field", "é")
-
-        d, log = driven(self, available=False)
-        with self.assertRaises(CtlError):
-            d.type("field", "é")
-        self.assertEqual(log, [], "refused before anything was touched")
 
     def test_waiting_on_the_screen_alone_follows_its_changes(self):
         d, log = driven(self)

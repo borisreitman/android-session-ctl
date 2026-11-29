@@ -40,6 +40,10 @@ class Plugin:
         known = next((name for name in s["screen"] if name in SCREENS), None)
         return SCREENS[known] if known else f"unknown ({', '.join(s['screen'])})"
 
+    def _known(self):
+        at = self._where()
+        return at if at in SCREENS.values() else None
+
     def status(self):
         info = self.asc.info()
         return {**info, "screen": self._where() if info.get("pid") else None}
@@ -75,7 +79,8 @@ class Plugin:
         at = self._where()
         if not at:
             self.asc.launch()
-            at = self.asc.wait_for(self._where, what="the app's first screen", timeout=15)
+        if at not in SCREENS.values():  # just launched, say, with no fragment resumed yet
+            at = self.asc.wait_for(self._known, what="one of the app's screens", timeout=15)
         if at == destination:
             return {"screen": at}
         self.asc.hide_keyboard()  # else Back would only close it

@@ -30,7 +30,7 @@ again at:
 - the keyboard, if it came up after the check;
 - the fragment that a guard depends on.
 
-Without the helper, none of this is rechecked either. Found by reading the code.
+Found by reading the code.
 
 1. [ ] Decide whether the helper should also refuse when another window covers the point.
 
@@ -38,7 +38,7 @@ Without the helper, none of this is rechecked either. Found by reading the code.
 
 Tried with a test app on the A13. An app can tell the helper is running (accessibility reads as enabled, and connecting
 to its socket is refused differently). It can take the socket's name while the helper is down, so that it cannot start
-and commands fall back to `uiautomator`. It receives no key, request or text.
+and, as the helper is required, commands fail. It receives no key, request or text.
 
 1. [ ] Decide whether this is acceptable. A name that changes at each start was tried and dropped for a fixed one.
 
@@ -47,8 +47,7 @@ and commands fall back to `uiautomator`. It receives no key, request or text.
 - A frozen helper took about 16 s to replace in one run. [ ] Shorten the waits if it happens in practice.
 - On a second computer, `helper status` shows a helper built for the first one as not running; `forThisComputer: false`
   is the clue. [ ] Say that it is running.
-- Text set directly may not trigger what key presses would. [ ] Consider a way to ask `type` for key presses without
-  stopping the helper.
+- Text set directly may not trigger what key presses would. [ ] Consider a way to ask `type` for key presses.
 
 ## Closed: one-step tap
 
@@ -58,9 +57,9 @@ the keyboard, the plugin's own app, guards).
 - [x] Built so that the computer checks as before, then the helper taps only if what is under the point is unchanged. A
   tap against an old screen was refused on the A13.
 
-## Closed: fallback while the helper is hung
+## Closed: a hung helper
 
-A helper alive but hung would still hold UI Automation, so `uiautomator dump` would fail too.
+A helper alive but hung would still hold UI Automation.
 
-- [x] It is killed before falling back, or replaced.
-- [x] Tried with a frozen helper: an earlier build fell back; the final one started a new helper.
+- [x] It is killed, and replaced.
+- [x] Tried with a frozen helper, before the helper was required: the final build started a new one.

@@ -7,7 +7,8 @@ plugin offers "greet Ada" or "open settings".
 - **Nothing is added to the tested app.**
 - **No server on the computer.** Each command is one process. Plugins are Python files and run on the computer.
 - **JSON output.** Errors are `{"error": ...}` with a non-zero exit status.
-- **Optional [resident helper](#resident-helper)** on the phone, which makes looking at the screen quicker.
+- **A [resident helper](#resident-helper)** on the phone looks at the screen, taps and sets text. The tool does not work
+  without it.
 
 ## Requirements
 
@@ -16,7 +17,9 @@ plugin offers "greet Ada" or "open settings".
 - `adb`, from the Android SDK's platform tools. It is found through `$ADB`, `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, the
   usual SDK folders, then `PATH`.
 - A phone or emulator with USB debugging on.
-- For the resident helper only: a JDK, and the SDK's build tools and a platform.
+- A JDK, and the SDK's build tools and a platform, to build the helper.
+- Ed25519 on the phone, for the helper. Tried on Android 13; older versions may lack it, and then the tool does not
+  work.
 
 ## Setup
 
@@ -33,10 +36,11 @@ plugin offers "greet Ada" or "open settings".
 
    The command runs from `.venv` without activating it. Without the copy in `~/bin`, use
    `.venv/bin/android-session-ctl`. After moving the repository, make `.venv` again.
-4. Check:
+4. Put the [resident helper](#resident-helper) on the phone, and check:
 
    ```bash
    android-session-ctl devices
+   android-session-ctl helper install     # once for each phone
    android-session-ctl status
    ```
 
@@ -91,6 +95,10 @@ when its element has moved or changed since the snapshot.
 (resumed; quick), `--activity`. With `--gone`, none of them may hold.
 
 `click` and `type` refuse disabled elements, and close the keyboard first when it covers the target.
+
+**A locked phone is an error.** Commands that look at or touch the screen, and plugin methods that do, fail at once if
+the phone is locked or its screen is off, also part way through a `wait`. `status` says which. `press wake` and
+`press sleep` always work, as do `logs`, `app`, `install` and `stop`.
 
 ## Plugins
 
@@ -179,16 +187,16 @@ Guards are a protection against accidents, not a barrier: `swipe` and `press ent
 
 ## Resident helper
 
-Without it, each look at the screen runs `uiautomator dump`, which starts, connects, waits for a second of quiet, dumps
-and exits. The helper is a small program that stays running on the phone and keeps that connection. It is not an app,
-and it knows nothing about any app.
+A small program that stays running on the phone, connected to UI Automation. It is not an app, and it knows nothing
+about any app.
 
 ```
-without:  CLI --adb--> uiautomator: start, connect, wait, dump, exit            (every time)
-with:     CLI --adb forward (port 8767)--> helper, already connected --> dump
+CLI --adb forward (port 8767)--> helper, already connected --> dump, tap, set text
 ```
 
-It is optional. Existing plugins need no changes.
+**It is required.** Every command that drives a phone first makes sure the helper answers, and fails if it cannot. Only
+`devices`, `help`, `helper ...`, the `plugin-...` commands and a plugin's `help` work without it. There is no fallback to
+`uiautomator dump`.
 
 ```bash
 android-session-ctl helper install      # build it for this computer, copy it to the phone, start it
@@ -220,32 +228,28 @@ The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
 | `set-text` | sets the text of the focused field, if it is the one named and is editable |
 | `stop` | exits |
 
-### What changes while it runs
+### How it looks, taps and types
 
 | | |
 |---|---|
-| Looking | the same XML, made by the same Android class. It waits for 500 ms without a UI event (`uiautomator`: 1 s). A screen still busy after 3 s is read anyway |
-| Tapping | happens only if what is under the point is still what was checked; otherwise the tool looks again, up to three times |
-| `type` | still taps the field, then sets its text directly, in any characters. `--focused`, and fields that do not accept this, use key presses (printable ASCII) |
+| Looking | the XML `uiautomator dump` would write, made by the same Android class. It waits for 500 ms without a UI event. A screen still busy after 3 s is read anyway |
+| Tapping | happens only if what is under the point is still what was checked; otherwise the tool looks again, up to three times. `tap --yes` checks nothing, and uses `input tap` |
+| `type` | taps the field, then sets its text directly, in any characters. `--focused`, and fields that do not accept this, use key presses (printable ASCII) |
 | `wait` | on text or ids only, reads again when the screen changes |
 
-A field that reacts only to key presses may behave differently when its text is set directly. `helper stop` returns to
-key presses.
+A field that reacts only to key presses may behave differently when its text is set directly.
 
-### Measured
+### Ports
 
-On a Galaxy A13 (Android 13), with the sample app. These were taken with the earlier JavaScript version of the command,
-before request signing was added, and have not been repeated since.
-
-| | without | with |
-|---|---|---|
-| `snapshot` command | 2.4 s | 0.6 s |
-| `plugin.sample greet` | 10.4 s | 3.2 s |
+The phone's side has no port: on every phone the helper listens on a socket of the same name. On the computer,
+`adb forward` leads one port to one phone. A phone gets **8767**; if that is taken, by another phone say, it gets the
+next free port and keeps it. `helper install --port <number>` and `helper start --port <number>` choose one.
 
 ### Starting and stopping
 
-- Commands use the helper after `helper install` or `helper start` on this computer, until `helper stop`.
-- A command that finds it down starts it again. So does a command that loses it half way.
+- `helper install` is needed once for each phone. From then on, a command that finds the helper down starts it again.
+  So does a command that loses it half way.
+- After `helper stop`, commands fail until `helper start`.
 - A tap or a text entry that was sent but not answered is **not repeated**, since it may have happened: the command
   fails and says so.
 - Copying it to the phone is always explicit (`install`, `upgrade`). A command warns when the version on the phone is
@@ -256,10 +260,10 @@ before request signing was added, and have not been repeated since.
 | When | What happens |
 |---|---|
 | **Idle** for 10 minutes | it disconnects from UI Automation and exits. `helper start --idle <minutes>` sets another limit, remembered for that phone |
-| `helper stop` | it is asked to exit, and killed if it is still there about 3 s later. Commands do not start it again |
+| `helper stop` | it is asked to exit, and killed if it is still there about 3 s later. Commands fail until `helper start` |
 | `helper upgrade`, `install`, `start --idle` | any running helper is killed, and a new one started |
 | It does not start, or hangs | the command kills it |
-| A command cannot use it | the command says why on stderr and kills it. Looking carries on with `uiautomator`; an unanswered tap or text entry fails. After a failed start or connection, it is not tried again for a minute |
+| It does not answer a request, or cannot read the screen | it is killed. A request that is safe to repeat is first tried on a new one; otherwise the command fails |
 | The phone reboots | it is gone. The next command starts it |
 
 - **Idle** means that no authenticated request is being handled, and none has been for the whole limit. Screen changes
@@ -269,8 +273,8 @@ before request signing was added, and have not been repeated since.
   by a helper already running, or when it cannot connect to UI Automation.
 
 **Stop it before UI Automator tests, Appium or your own `uiautomator dump`.** Android normally allows one UI Automation
-connection, and `uiautomator dump` is killed while the helper holds it. It connects without suspending accessibility
-services such as TalkBack.
+connection, and `uiautomator dump` is killed while the helper holds it. Run `helper start` afterwards. It connects
+without suspending accessibility services such as TalkBack.
 
 ### Security
 
@@ -278,7 +282,7 @@ The helper runs as `shell`, the user `adb` commands run as. It can read the scre
 `adb shell uiautomator` and `adb shell input` already can, but it stays running. It is not root.
 
 - The socket on the phone accepts only the `shell` and root users. Other connections are closed unanswered.
-- The computer reaches it on `127.0.0.1:8767`, through `adb forward`.
+- The computer reaches it on `127.0.0.1`, port 8767 or [the phone's own](#ports), through `adb forward`.
 - Every request must also be signed, as follows.
 
 #### Authentication
@@ -306,22 +310,23 @@ What an ordinary app on the phone could do, as tried with a test app on the A13:
 
 - It cannot see the process or connect to its socket. The folder with the helper's files is open to `shell` only.
 - It **can tell** that something is there: accessibility reads as enabled, and connecting is refused differently.
-- It **can take the socket's name** while the helper is down. The helper then cannot start and commands fall back to
-  `uiautomator`. The app receives no key, request or text.
+- It **can take the socket's name** while the helper is down. The helper then cannot start, and commands fail. The app
+  receives no key, request or text.
 
 ### Limits
 
-- Tried only on a Galaxy A13 with Android 13. Ed25519 may be missing on older versions; the helper then fails to start.
+- Tried on a Galaxy A13 with Android 13 and a Galaxy S22 with Android 16. Ed25519 may be missing on older versions; the
+  helper then fails to start.
 - Not tested: unplugging the cable, a reboot, turning USB debugging off, an emulator, how it reads an animating screen,
   and use alongside Appium. It did survive `adb reconnect`.
 - It uses internal Android interfaces, which can change between versions.
 
 ## Limits
 
-- A phone locked with a PIN has to be unlocked by hand.
+- A locked phone has to be unlocked by hand.
 - Physical actions, such as scanning a code, need a person.
 - Screens that set `FLAG_SECURE` give black screenshots.
-- Without the helper, looking can fail while the screen is animating, and `type` takes printable ASCII only.
+- `type --focused`, and fields that do not accept their text directly, take printable ASCII only.
 - It is not a test framework. For repeatable tests, write Espresso or UI Automator tests.
 
 ## Settings

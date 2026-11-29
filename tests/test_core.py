@@ -71,13 +71,30 @@ class FakeDevice:
             self.sent.append(command)
         return ""
 
-    def exec_out(self, command, **options):
-        return self.xml
+
+class FakeHelper:
+    """Reads the fake device's screen; its taps are recorded as "tap x y"."""
+
+    def __init__(self, device):
+        self.device = device
+
+    def dump(self, **options):
+        return {"xml": self.device.xml, "id": "1", "seq": 1}
+
+    def tap(self, dump, point):
+        self.device.sent.append(f"tap {point[0]} {point[1]}")
+        return True
+
+    def set_text(self, field):
+        return {"ok": False, "reason": "not here"}
+
+    def changed(self, after, timeout_ms):
+        return None
 
 
 def make_driver(case, **options):
     device = FakeDevice()
-    return Driver(device, cache_dir=temp(case, "cache"), **options), device.sent
+    return Driver(device, FakeHelper(device), cache_dir=temp(case, "cache"), **options), device.sent
 
 
 class UiDump(unittest.TestCase):
@@ -134,7 +151,7 @@ class Refs(unittest.TestCase):
         ok = d.snapshot().find("ok")
         self.assertEqual(os.stat(d.ref_file()).st_mode & 0o777, 0o600)
         d.click(ok.ref)
-        self.assertEqual(sent, ["input tap 180 350"])
+        self.assertEqual(sent, ["tap 180 350"])
         d.device.xml = XML.replace('text="OK"', 'text="Cancel"')
         with self.assertRaisesRegex(CtlError, "Stale"):
             d.click(ok.ref)
@@ -157,7 +174,7 @@ class Refs(unittest.TestCase):
         moved = d.ui().find("ok")
         d.click(moved)
         d.click(describe_element(moved))  # the printed form, as `click` returns it
-        self.assertEqual(sent, ["input tap 50 150"] * 3)
+        self.assertEqual(sent, ["tap 50 150"] * 3)
 
         # Looking an element up in another dump follows the element too.
         self.assertEqual(d.ui().find(held).id, "ok")
@@ -186,10 +203,10 @@ class Acting(unittest.TestCase):
         with self.assertRaisesRegex(CtlError, "Refused"):
             d.tap(100, 350)
         d.tap(500, 350)
-        self.assertEqual(sent, ["input tap 500 350"])
+        self.assertEqual(sent, ["tap 500 350"])
         allowed, sent = make_driver(self, guards_for=guards_for, yes=True)
         allowed.click("ok")
-        self.assertEqual(sent, ["input tap 180 350"])
+        self.assertEqual(sent, ["tap 180 350"])
 
     def test_coordinates(self):
         d, sent = make_driver(self, yes=True)
@@ -201,6 +218,33 @@ class Acting(unittest.TestCase):
         self.assertEqual(d.swipe("1", "2", "3", "4"), {"swiped": [1, 2, 3, 4, 300]})
         with self.assertRaisesRegex(CtlError, "swipe needs"):
             d.swipe("1")
+
+    def test_a_locked_or_dark_phone_is_an_error_at_once(self):
+        for state, why in (
+            ("  mWakefulness=Awake\n  isKeyguardShowing=true", "phone is locked"),
+            ("  mWakefulness=Asleep\n  isKeyguardShowing=false", "screen is off"),
+        ):
+            d, sent = make_driver(self)
+            d.device.shell = lambda command, **o: state if "isKeyguardShowing" in command else (sent.append(command) or "")
+            for action in (
+                lambda: d.click("ok"),
+                lambda: d.tap(1, 1),
+                lambda: d.press("back"),
+                lambda: d.swipe(1, 2, 3, 4),
+                lambda: d.type(None, "x"),
+                lambda: d.screen(),
+                lambda: d.screenshot("never.png"),
+                lambda: d.launch("com.example.app"),
+                lambda: d.restart("com.example.app"),
+                lambda: d.wait(text="row", timeout=60),
+                lambda: d.wait_for(lambda: False, timeout=0),
+            ):
+                with self.assertRaisesRegex(CtlError, why) as caught:
+                    action()
+                self.assertEqual(caught.exception.exit_code, 1)
+            self.assertEqual(sent, [], "nothing else was asked of the phone")
+            d.press("wake")
+            self.assertEqual(sent, ["input keyevent KEYCODE_WAKEUP"])
 
     def test_wait_for_times_out_with_exit_code_124(self):
         d, _ = make_driver(self)
@@ -312,12 +356,13 @@ class Parsers(unittest.TestCase):
                 return keyboard if up else "mInputShown=false"
             if "KEYCODE_BACK" in command:
                 up = False
-            sent.append(command)
+            if command.startswith("input "):
+                sent.append(command)
             return ""
 
         d.device.shell = shell
         d.click("ok")  # at y=350, under the keyboard
-        self.assertEqual(sent, ["input keyevent KEYCODE_BACK", "input tap 180 350"])
+        self.assertEqual(sent, ["input keyevent KEYCODE_BACK", "tap 180 350"])
         self.assertEqual(d.hide_keyboard(), {"hidden": False})
 
     def test_preferences_xml(self):
