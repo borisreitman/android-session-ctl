@@ -191,7 +191,7 @@ A small program that stays running on the phone, connected to UI Automation. It 
 about any app.
 
 ```
-CLI --adb forward (port 8767)--> helper, already connected --> dump, tap, set text
+CLI --adb forward (the phone's port)--> helper, already connected --> dump, tap, set text
 ```
 
 **It is required.** Every command that drives a phone first makes sure the helper answers, and fails if it cannot. Only
@@ -241,9 +241,39 @@ A field that reacts only to key presses may behave differently when its text is 
 
 ### Ports
 
-The phone's side has no port: on every phone the helper listens on a socket of the same name. On the computer,
-`adb forward` leads one port to one phone. A phone gets **8767**; if that is taken, by another phone say, it gets the
-next free port and keeps it. `helper install --port <number>` and `helper start --port <number>` choose one.
+The phone's side has no port. On every phone the helper listens on a local socket of the same name,
+`android-session-ctl-helper`, so that it can check who is connecting. The port is on the computer: `adb forward` makes
+`adb` listen there and pass each connection to that socket on **one** phone. So every phone needs a port of its own.
+
+```
+127.0.0.1:8767  --adb-->  phone R5CTA01114F, socket android-session-ctl-helper
+127.0.0.1:8768  --adb-->  phone R5CTB1SXKRP, socket android-session-ctl-helper
+```
+
+**A phone is always mapped to the same port.** The mapping is kept by serial number, for all phones together, in
+`~/.config/android-session-ctl/helper-ports.json`:
+
+```json
+{
+  "R5CTA01114F": 8767,
+  "R5CTB1SXKRP": 8768
+}
+```
+
+| When | What happens |
+|---|---|
+| A phone's first command | it gets the lowest free port from **8767** that is no other phone's. If `adb` already forwards a port to its helper, it keeps that one |
+| Later commands | the same port, whichever other phones are connected, and in whatever order they are used. A forward that is gone, after a reconnect say, is made again |
+| A phone is not connected | its port stays reserved for it |
+| Something else holds a phone's port | commands for that phone fail and say what holds it. The phone is not moved |
+| `helper install --port <number>`, `helper start --port <number>` | the phone gets that port from then on. Another phone's port, or one in use, is refused. Ports from 1024 to 65535 |
+| `helper stop` | the forward is removed; the mapping stays |
+
+- `helper status` shows a phone's `port`, and `adb forward --list` what is forwarded now.
+- To free the port of a phone you no longer use, delete its line from the file, keeping the rest valid JSON.
+- The mapping goes by the serial number `adb` shows, so a phone connected over Wi-Fi, which shows another, gets another
+  port.
+- It moves with `$ANDROID_SESSION_CTL_CONFIG_DIR`. Two such folders keep two separate mappings.
 
 ### Starting and stopping
 
@@ -282,7 +312,7 @@ The helper runs as `shell`, the user `adb` commands run as. It can read the scre
 `adb shell uiautomator` and `adb shell input` already can, but it stays running. It is not root.
 
 - The socket on the phone accepts only the `shell` and root users. Other connections are closed unanswered.
-- The computer reaches it on `127.0.0.1`, port 8767 or [the phone's own](#ports), through `adb forward`.
+- The computer reaches it on `127.0.0.1`, at [the phone's port](#ports), through `adb forward`.
 - Every request must also be signed, as follows.
 
 #### Authentication
@@ -335,7 +365,7 @@ What an ordinary app on the phone could do, as tried with a test app on the A13:
 |---|---|
 | `ANDROID_SESSION_CTL_DEVICE`, `ANDROID_SERIAL` | which device |
 | `ANDROID_SESSION_CTL_PLUGINS` | plugin folders, separated like `PATH` |
-| `ANDROID_SESSION_CTL_CONFIG_DIR` | default `~/.config/android-session-ctl`: plugin path, application ids, the helper key |
+| `ANDROID_SESSION_CTL_CONFIG_DIR` | default `~/.config/android-session-ctl`: plugin path, application ids, the helper key, each phone's port |
 | `ANDROID_SESSION_CTL_CACHE_DIR` | default `~/.cache/android-session-ctl`: snapshot refs, helper builds and state |
 | `ANDROID_SESSION_CTL_DEBUG` | print stack traces |
 | `ADB`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` | where `adb` and the SDK are |

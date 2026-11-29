@@ -8,7 +8,10 @@ Timeouts are in seconds here; those inside a request to the helper are in millis
 """
 
 import base64
+import contextlib
+import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -36,8 +39,9 @@ JAR = f"{DIR}/helper.jar"
 SOCKET = "localabstract:android-session-ctl-helper"
 HELPER_KEY = f"{DIR}/helper.pub"  # new at each start, readable and writable by the shell user alone
 UNSIGNED = 'static final String CLI_KEY = "";'  # the line of the source that takes this computer's key
-PORT = 8767  # the default, on this computer; the browser and Windows tools have 8765 and 8766
-PORTS = 20  # how many, from a phone's port on, are tried for one that is free
+PORT = 8767  # the first phone's, on this computer; the browser and Windows tools have 8765 and 8766
+PORTS = 20  # how many ports that cannot be had are passed over, in finding a new phone one
+PORT_MAP = "helper-ports.json"  # in the configuration directory: {serial: port}, for every phone
 PROCESS = "asc_helper"
 IDLE_MINUTES = 10
 INSTALL = "Run `android-session-ctl helper install`."
@@ -209,9 +213,9 @@ class Unanswered(CtlError):
 
 
 class Helper:
-    def __init__(self, device, cache_dir=None, key_dir=None, build=build_jar, send=exchange, warn=None, start_timeout=10):
+    def __init__(self, device, cache_dir=None, config_dir=None, build=build_jar, send=exchange, warn=None, start_timeout=10):
         self.device = device
-        self.key_dir = Path(key_dir) if key_dir else config_directory()
+        self.config_dir = Path(config_dir) if config_dir else config_directory()
         self.cache_dir = Path(cache_dir) if cache_dir else cache_directory()
         self.build = build
         self.send = send
@@ -222,7 +226,7 @@ class Helper:
         self.ready = False  # whether it has answered, and not been given up on since
 
     def key(self):
-        self._own_key = self._own_key or computer_key(self.key_dir)
+        self._own_key = self._own_key or computer_key(self.config_dir)
         return self._own_key
 
     def request(self, link, request, timeout):
@@ -263,10 +267,6 @@ class Helper:
         self.link = None
         self.device.shell(f"p=$(pidof {PROCESS}) && kill -9 $p; true")
 
-    def port(self):
-        """The port on this computer for this phone: the one it had last, at first the default."""
-        return self.load().get("port") or PORT
-
     def forwards(self):
         lines = (line.split() for line in self.device.adb(["forward", "--list"]).split("\n"))
         return [dict(zip(("serial", "local", "remote"), fields)) for fields in lines if len(fields) == 3]
@@ -293,20 +293,75 @@ class Helper:
                 raise
 
     def forward(self):
-        """The port that leads to this phone's helper: its own, or if that is taken, by another phone say, the next
-        free one, which is then remembered. Asked each time: a forward is gone after a reconnect."""
-        first = self.port()
-        last = min(first + PORTS, 65536) - 1
-        for port in range(first, last + 1):
-            try:
+        """This phone's port, made to lead to its helper. Asked each time: a forward is gone after a reconnect."""
+        port = self.port()
+        if port is None:
+            return self.assign()
+        try:
+            self.claim(port)
+        except CtlError as err:
+            raise CtlError(
+                f"{err}. It is this phone's port: free it, or give the phone another with `helper start --port <number>`"
+            ) from None
+        return port
+
+    # ---- which port is which phone's -------------------------------------------
+    # One map for all phones. A phone is given a port the first time and keeps it, connected or not.
+
+    def ports(self):
+        """{serial: port}"""
+        file = self.config_dir / PORT_MAP
+        try:
+            return dict(json.loads(file.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError) as err:
+            raise CtlError(f"Cannot read the ports in {file}: {err}") from None
+
+    @contextlib.contextmanager
+    def changing_ports(self):
+        """The map, to change: by one command at a time, and saved if the block succeeds."""
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.config_dir / f"{PORT_MAP}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ports = self.ports()
+            yield ports
+            new = self.config_dir / f"{PORT_MAP}.new"
+            write_private(new, json.dumps(ports, indent=2))
+            os.replace(new, self.config_dir / PORT_MAP)  # never seen half written
+
+    def port(self):
+        """The port on this computer that is this phone's, or None if it has not been given one."""
+        return self.ports().get(self.device.serial)
+
+    def assign(self):
+        """Give this phone a port that is no other phone's, and have it lead to the helper."""
+        with self.changing_ports() as ports:
+            if self.device.serial in ports:  # another command has just done it
+                port = ports[self.device.serial]
                 self.claim(port)
-            except CtlError as err:
-                failure = err
-                continue
-            if port != self.load().get("port"):
-                self.save(port=port)
-            return port
-        raise CtlError(f"No port from {first} to {last} could be forwarded to the helper: {failure}")
+                return port
+            taken = set(ports.values())
+            # One that already leads to this phone's helper comes first.
+            leading = [
+                int(f["local"].removeprefix("tcp:"))
+                for f in self.forwards()
+                if f["serial"] == self.device.serial and f["remote"] == SOCKET and f["local"].startswith("tcp:")
+            ]
+            failures = []
+            for port in itertools.chain(leading, range(PORT, 65536)):
+                if port in taken:
+                    continue
+                try:
+                    self.claim(port)
+                except CtlError as err:
+                    failures.append(err)
+                    if len(failures) >= PORTS:
+                        break
+                    continue
+                ports[self.device.serial] = port
+                return port
+            raise CtlError(f"No free port for this phone from {PORT} on: {failures[-1] if failures else 'all are taken'}")
 
     def unforward(self, keep=None):
         for f in self.forwards():
@@ -509,14 +564,18 @@ class Helper:
         return answer
 
     def use_port(self, port=None):
-        """Move this phone to a chosen port. One that is taken is refused."""
+        """Give this phone a chosen port. One that is another phone's, or taken, is refused."""
         if port is None or port == self.port():
             return
         if not (isinstance(port, int) and 1024 <= port <= 65535):
             raise CtlError("--port takes a number from 1024 to 65535")
-        self.claim(port)
-        self.unforward(keep=port)
-        self.save(port=port)
+        with self.changing_ports() as ports:
+            owner = next((serial for serial, kept in ports.items() if kept == port), None)
+            if owner not in (None, self.device.serial):
+                raise CtlError(f"port {port} is kept for the phone {owner} (see {self.config_dir / PORT_MAP})")
+            self.claim(port)
+            self.unforward(keep=port)
+            ports[self.device.serial] = port
 
     def install(self, port=None):
         """The first copy onto a phone, or again when none answers there."""

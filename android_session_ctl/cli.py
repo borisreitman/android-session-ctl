@@ -45,8 +45,8 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
         a program that stays on the phone and looks at the screen, taps and sets text. Required: run
         `helper install` once for each phone. Commands start it if it is down (it exits after 10 idle
         minutes). Stop it before UI Automator tests or Appium; until `helper start`, commands then fail.
-        It is reached on port 8767 here, or for another phone the next free one; `install` and `start`
-        take --port <number> to choose.
+        Each phone has a port of its own here, from 8767 on, kept for it; `install` and `start` take
+        --port <number> to choose.
   android-session-ctl plugin.<name> [method] [args...]
   android-session-ctl plugin-list
   android-session-ctl plugin-path [list | add <dir> | remove <dir>]

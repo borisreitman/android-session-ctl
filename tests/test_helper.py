@@ -149,7 +149,7 @@ class FakePhone:
         if action == "--list":
             return "\n".join(self.forwards)
         if action == "--no-rebind":
-            self.forwards.append(f"TEST {rest[0]} {rest[1]}")
+            self.forwards.append(f"{self.serial} {rest[0]} {rest[1]}")
         if action == "--remove":
             self.forwards = [f for f in self.forwards if f" {rest[0]} " not in f]
         return ""
@@ -178,7 +178,7 @@ def client(case, stopped=False, fail=(), **options):
         return {"ok": True, "id": "1", "seq": 1, "xml": "<hierarchy />"}
 
     helper = Helper(
-        state, cache_dir=temp(case, "cache"), key_dir=temp(case, "key"), send=send, start_timeout=0, warn=warnings.append
+        state, cache_dir=temp(case, "cache"), config_dir=temp(case, "config"), send=send, start_timeout=0, warn=warnings.append
     )
     if stopped:
         helper.save(stopped=True)
@@ -233,35 +233,65 @@ class Client(unittest.TestCase):
         helper, _, _, _ = client(self, running=True, fail=[True])
         self.assertTrue(helper.dump(), "looking again does no harm")
 
-    def test_a_second_phone_takes_the_next_free_port_and_keeps_it(self):
-        helper, state, _, _ = client(self, running=True)
-        state.forwards.append(f"OTHER tcp:{PORT} localabstract:android-session-ctl-helper")
-        self.assertTrue(helper.dump())
-        self.assertEqual(helper.port(), PORT + 1)
-        state.forwards.clear()  # the other phone has gone
-        helper.ready = False  # as the next command would be
-        self.assertTrue(helper.dump())
-        self.assertEqual(state.forwards, [f"TEST tcp:{PORT + 1} localabstract:android-session-ctl-helper"])
+    def test_each_phone_keeps_a_port_of_its_own_whichever_is_connected(self):
+        shared = temp(self, "config")
 
-    def test_a_chosen_port_that_is_taken_is_refused_and_not_kept(self):
+        def phone(serial, forwards=()):
+            """A new command, for this phone, with these forwards on the computer."""
+            state = FakePhone(running=True)
+            state.serial = serial
+            state.forwards = list(forwards)
+            return Helper(state, cache_dir=temp(self, "cache"), config_dir=shared), state
+
+        # One at a time, so each port is free when the other phone comes.
+        self.assertEqual(phone("A")[0].forward(), PORT)
+        self.assertEqual(phone("B")[0].forward(), PORT + 1)
+        b, state = phone("B")
+        self.assertEqual(b.forward(), PORT + 1)
+        self.assertEqual(state.forwards, [f"B tcp:{PORT + 1} localabstract:android-session-ctl-helper"])
+        self.assertEqual(phone("A")[0].forward(), PORT)
+        self.assertEqual(b.ports(), {"A": PORT, "B": PORT + 1})
+
+        # A new phone passes over a port something else holds; one that has a port is not moved off it.
+        held = f"X tcp:{PORT + 2} localabstract:other"
+        self.assertEqual(phone("C", [held])[0].forward(), PORT + 3)
+        with self.assertRaisesRegex(CtlError, "this phone's port"):
+            phone("A", [f"X tcp:{PORT} localabstract:other"])[0].forward()
+        self.assertEqual(b.ports()["A"], PORT)
+
+    def test_a_forward_a_phone_already_has_becomes_its_port(self):
+        helper, state, _, _ = client(self)
+        state.forwards.append("TEST tcp:9000 localabstract:android-session-ctl-helper")
+        self.assertEqual(helper.forward(), 9000)
+        self.assertEqual(helper.port(), 9000)
+
+    def test_a_chosen_port_that_is_taken_or_another_phones_is_refused_and_not_kept(self):
         helper, state, _, _ = client(self, running=True)
+        helper.forward()
         state.forwards.append("OTHER tcp:9000 localabstract:android-session-ctl-helper")
         with self.assertRaisesRegex(CtlError, "already forwards"):
             helper.use_port(9000)
+        with helper.changing_ports() as ports:
+            ports["AWAY"] = 9002
+        with self.assertRaisesRegex(CtlError, "kept for the phone AWAY"):
+            helper.use_port(9002)
         self.assertEqual(helper.port(), PORT)
         helper.use_port(9001)
         self.assertEqual(helper.port(), 9001)
+        self.assertNotIn(f"TEST tcp:{PORT} localabstract:android-session-ctl-helper", state.forwards)
 
     def test_through_the_real_exchange(self):
         state = FakePhone(running=True)
-        helper = Helper(state, cache_dir=temp(self, "cache"), key_dir=temp(self, "key"))
+        helper = Helper(state, cache_dir=temp(self, "cache"), config_dir=temp(self, "config"))
         stand_in = StandIn(
             helper.key().public_key,
             answer=lambda r: {"ok": True, "version": expected_version(), "id": "1", "seq": 2, "xml": "<hierarchy />"},
         )
         self.addCleanup(stand_in.close)
         state.forwards.append(f"TEST tcp:{stand_in.port} localabstract:android-session-ctl-helper")
-        helper.save(port=stand_in.port, helperKey=stand_in.helper_key)
+        with helper.changing_ports() as ports:
+            ports["TEST"] = stand_in.port
+        helper.save(helperKey=stand_in.helper_key)
         self.assertEqual(helper.dump()["seq"], 2)
         self.assertEqual([r["op"] for r in stand_in.requests], ["ping", "dump"])
 

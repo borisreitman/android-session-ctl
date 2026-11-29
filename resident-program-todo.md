@@ -48,7 +48,7 @@ It knows nothing about any app. Screens, state and guards stay in the plugins.
 
 - Required: no command drives a phone without it, and there is no fallback to `uiautomator`. `helper install` once for
   each phone; after `helper stop`, commands fail until `helper start`.
-- Port 8767 on the computer, or for another phone the next free one.
+- Each phone keeps a port of its own on the computer, from 8767 on, in `helper-ports.json`.
 - Exits after 10 idle minutes (`start --idle`). The next command, or one that loses it half way, starts it again.
 - A tap or text entry that was sent but not answered is not repeated.
 - One that does not answer is killed, and the next request starts another.
@@ -61,7 +61,7 @@ Decided during the build, in place of the per-start token first planned:
 
 - Ed25519 signatures both ways. The computer's private key stays on the computer; the public half is built into the
   helper. The helper makes its own pair at each start and puts the public half where only `shell` can read it.
-- Fixed socket name on the phone; on the computer, port 8767 or the next free one.
+- Fixed socket name on the phone; on the computer, a fixed port for each phone.
 - The phone's socket accepts only the `shell` and root users.
 - It connects without suspending accessibility services such as TalkBack (flag set; not tried with TalkBack on).
 - A phone's helper obeys one computer; another one has to run `helper upgrade`.
