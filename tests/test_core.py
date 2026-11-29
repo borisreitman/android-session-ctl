@@ -266,6 +266,53 @@ class Acting(unittest.TestCase):
         with self.assertRaisesRegex(CtlError, "Not a package name"):
             d.screen("top")
 
+    def test_a_failed_dump_is_not_read_as_nothing_showing(self):
+        head = "TASK 1:com.example.app id=1\n  ACTIVITY com.example.app/.MainActivity abc123 pid=42\n"
+        for output, why in (
+            (head + "    Failure while dumping the activity: java.io.IOException: Timeout\n", "IOException: Timeout"),
+            ("\n*** SERVICE 'activity' DUMP TIMEOUT (10000ms) EXPIRED ***\n", "ran out of time"),
+            (DUMPSYS + "*** SERVICE 'activity' DUMP TIMEOUT (10000ms) EXPIRED ***\n", "ran out of time"),
+        ):
+            front = "com.example.app"
+            guard = {"id": "ok", "fragment": "HomeFragment"}
+            d, sent = make_driver(self, guards_for=lambda package: [guard])
+
+            def shell(command, **options):
+                if "mCurrentFocus" in command:
+                    return f"  mCurrentFocus=Window{{1a u0 {front}/.MainActivity}}"
+                if command.startswith("dumpsys activity"):
+                    return output
+                if command.startswith("input "):
+                    sent.append(command)
+                return ""
+
+            d.device.shell = shell
+            with self.assertRaisesRegex(CtlError, why):
+                d.screen()
+            with self.assertRaisesRegex(CtlError, f"Timed out.*{why}"):
+                d.wait(fragment="HomeFragment", gone=True, timeout=0)
+            front = "com.other.app"
+            shown = d.screen("com.example.app")  # not in front: said, not raised
+            self.assertEqual((shown["foreground"], shown["resumed"]), (False, []))
+            self.assertIn(why, shown["dumpFailed"])
+            with self.assertRaisesRegex(CtlError, f"Cannot check a guard.*{why}"):
+                d.click("ok")
+            self.assertEqual(sent, [])
+
+    def test_a_failed_dump_of_an_activity_behind_does_not_matter(self):
+        d, _ = make_driver(self)
+        behind = "  ACTIVITY com.example.app/.Other def456 pid=42\n    Failure while dumping the activity: x\n"
+
+        def shell(command, **options):
+            if "mCurrentFocus" in command:
+                return "  mCurrentFocus=Window{1a u0 com.example.app/.MainActivity}"
+            return DUMPSYS + behind if command.startswith("dumpsys activity") else ""
+
+        d.device.shell = shell
+        shown = d.screen()
+        self.assertEqual(shown["screen"], ["ListFragment"])
+        self.assertNotIn("dumpFailed", shown)
+
     def test_wait_for_times_out_with_exit_code_124(self):
         d, _ = make_driver(self)
         with self.assertRaises(CtlError) as caught:

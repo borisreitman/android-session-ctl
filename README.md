@@ -164,6 +164,11 @@ when its element has moved or changed since the snapshot.
 the phone is locked or its screen is off, also part way through a `wait`. `status` says which. `press wake` and
 `press sleep` always work, as do `logs`, `app`, `install` and `stop`.
 
+**An app that does not answer** Android's request for its fragments is an error while it is in front: `screen` fails,
+and `wait --fragment` keeps trying until it times out, then says why. For an app that is not in front, `screen <package>`
+lists no fragments and gives the reason in `dumpFailed`. A tap that a guard limits to a fragment is refused if the
+fragments cannot be read.
+
 ## Recording
 
 A recording is a video of one phone's screen, together with the history of the commands run on that phone while it was

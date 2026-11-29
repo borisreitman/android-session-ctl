@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .adb import CtlError, quote, write_private
-from .fragments import parse_activities, summarize
+from .fragments import dump_failure, parse_activities, summarize
 from .ui import Snapshot, describe_element, is_element, parse_target, ref_of, show_target, signature
 
 _PACKAGE_RE = re.compile(r"[A-Za-z]\w*(\.[A-Za-z]\w*)+", re.A)
@@ -203,13 +203,14 @@ class Driver:
         }
 
     def screen(self, package=None):
-        """The foreground app's live fragments; with a package, that app's, in front or not."""
+        """The foreground app's live fragments; with a package, that app's, in front or not. If Android cannot dump
+        them, that is an error for the app in front; for another, `dumpFailed` says why none are listed."""
         if package:
             check_package(package)
         self.require_unlocked()
 
-        # One app's activities only. `dumpsys activity top` goes through every app's, the one in front last, and on a
-        # phone where some are slow to answer it runs out of time before getting there.
+        # One app's activities only. `dumpsys activity top` goes through many apps', and on a phone where some do not
+        # answer, it can run out of time before reaching the one wanted.
         def activities(name):
             return self.shell(f"dumpsys activity {quote(name)}") if name else ""
 
@@ -224,13 +225,19 @@ class Driver:
         wanted = package or focus["package"]
         mine = [a for a in parse_activities(dump) if a["package"] == wanted]
         activity = next((a for a in mine if a["resumed"]), mine[-1] if mine else None)
+        foreground = bool(wanted) and focus["package"] == wanted
+        failure = dump_failure(dump, mine)
+        if failure and foreground:  # an empty list would say that nothing is showing
+            raise CtlError(f"Cannot read the fragments of {wanted}, Android's dump of it failed: {failure}")
+        shown = activity if activity and not failure else None  # a dump cut off lists only some fragments
         return {
             "package": wanted,
-            "foreground": bool(wanted) and focus["package"] == wanted,
+            "foreground": foreground,
             "focus": focus,
             "activity": activity["activity"] if activity else None,
-            **(summarize(activity) if activity else {"resumed": [], "screen": []}),
-            "fragments": activity["fragments"] if activity else [],
+            **(summarize(shown) if shown else {"resumed": [], "screen": []}),
+            "fragments": shown["fragments"] if shown else [],
+            **({"dumpFailed": failure} if failure else {}),
         }
 
     def ui(self, quiet_ms=None):
@@ -311,7 +318,10 @@ class Driver:
                     continue
                 if rule.get("fragment"):
                     if resumed is None:
-                        resumed = self.screen(package)["resumed"]
+                        shown = self.screen(package)
+                        if "dumpFailed" in shown:  # the guard may apply, so do not tap
+                            raise CtlError(f"Cannot check a guard, Android's dump of {package} failed: {shown['dumpFailed']}")
+                        resumed = shown["resumed"]
                     if rule["fragment"] not in resumed:
                         continue
                 raise CtlError(f"Refused: {rule.get('reason') or 'a plugin guards this control'}. Pass --yes if that is intended.")

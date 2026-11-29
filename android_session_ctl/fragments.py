@@ -5,7 +5,7 @@ import re
 
 
 def parse_activities(output):
-    """One dict per activity: package, activity, pid, resumed, fragments."""
+    """One dict per activity: package, activity, pid, resumed, fragments, and `failure` if Android could not dump it."""
     activities = []
     current = None
     lines = output.split("\n")
@@ -24,6 +24,9 @@ def parse_activities(output):
             continue
         if not current:
             continue
+        failure = re.match(r"\s*Failure while dumping the activity: (.*)", line)
+        if failure:
+            current["failure"] = failure[1].strip()
         if re.search(r"\bmResumed=true\b.*\bmStopped=false\b", line):
             current["resumed"] = True
         # "      HomeFragment{5a8766b} (uuid id=0x7f... tag=...)" followed by mFragmentId and mState.
@@ -52,6 +55,16 @@ def _nest(fragments):
             open_indents.pop()
         f["depth"] = len(open_indents)
         open_indents.append(indent)
+
+
+def dump_failure(output, activities):
+    """Why a dump does not tell what these activities, one app's, are showing; None if it does."""
+    cut = re.search(r"^\*\*\* SERVICE '\w+' DUMP TIMEOUT .*?EXPIRED", output, re.M)
+    if cut:
+        return "dumpsys ran out of time"
+    if any(a["resumed"] for a in activities):
+        return None  # the one showing was read; others do not matter
+    return next((a["failure"] for a in activities if "failure" in a), None)
 
 
 def summarize(activity):
