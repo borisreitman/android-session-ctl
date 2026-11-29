@@ -1,4 +1,4 @@
-"""The app's live fragments, read from `dumpsys activity top`. That output is a debugging aid whose format Android
+"""The app's live fragments, read from `dumpsys activity <package>`. That output is a debugging aid whose format Android
 does not promise, so this is the one place that depends on it."""
 
 import re

@@ -247,6 +247,25 @@ class Acting(unittest.TestCase):
             d.press("wake")
             self.assertEqual(sent, ["input keyevent KEYCODE_WAKEUP"])
 
+    def test_screen_asks_for_one_apps_activities_alone(self):
+        d, _ = make_driver(self)
+        asked = []
+
+        def shell(command, **options):
+            if "mCurrentFocus" in command:
+                return "  mCurrentFocus=Window{1a u0 com.example.app/.MainActivity}"
+            if command.startswith("dumpsys activity"):
+                asked.append(command)
+                return DUMPSYS
+            return ""
+
+        d.device.shell = shell
+        for package in (None, "com.example.app"):  # the app in front, or the one named
+            self.assertEqual(d.screen(package)["screen"], ["ListFragment"])
+        self.assertEqual(asked, ["dumpsys activity com.example.app"] * 2)
+        with self.assertRaisesRegex(CtlError, "Not a package name"):
+            d.screen("top")
+
     def test_wait_for_times_out_with_exit_code_124(self):
         d, _ = make_driver(self)
         with self.assertRaises(CtlError) as caught:

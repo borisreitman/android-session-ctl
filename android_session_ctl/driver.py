@@ -204,11 +204,23 @@ class Driver:
 
     def screen(self, package=None):
         """The foreground app's live fragments; with a package, that app's, in front or not."""
+        if package:
+            check_package(package)
         self.require_unlocked()
-        with ThreadPoolExecutor(max_workers=1) as pool:  # both at once
-            dumping = pool.submit(self.shell, "dumpsys activity top")
+
+        # One app's activities only. `dumpsys activity top` goes through every app's, the one in front last, and on a
+        # phone where some are slow to answer it runs out of time before getting there.
+        def activities(name):
+            return self.shell(f"dumpsys activity {quote(name)}") if name else ""
+
+        if package:
+            with ThreadPoolExecutor(max_workers=1) as pool:  # both at once
+                dumping = pool.submit(activities, package)
+                focus = self.focus()
+                dump = dumping.result()
+        else:
             focus = self.focus()
-            dump = dumping.result()
+            dump = activities(focus["package"])
         wanted = package or focus["package"]
         mine = [a for a in parse_activities(dump) if a["package"] == wanted]
         activity = next((a for a in mine if a["resumed"]), mine[-1] if mine else None)
