@@ -247,6 +247,23 @@ android-session-ctl recording-annotation "Now, test filling an input field"
   the commands.
 - **It is never redacted.** Do not put passwords or keys in it.
 
+### Demo
+
+[`sample-app/sample-scripts/demo.sh`](sample-app/sample-scripts/demo.sh) records the [sample app](#development) being
+driven by many commands, with an annotation before each part. Some commands are meant to be refused or to time out.
+
+```bash
+sample-app/sample-scripts/demo.sh <nickname> [<output folder>]
+```
+
+- It needs `bash`, and a registered, unlocked phone with the resident helper and the sample app on it.
+- **It erases the sample app's saved data.**
+- The video and its history go to the output folder, `~/Movies/android-session-ctl` unless given, and two screenshots to
+  `demo-screenshots` inside it.
+- It restarts the app while recording, so **the phone's home screen is in the video** for a moment, with whatever is on
+  it.
+- `ASC` names another `android-session-ctl` to run; the default is the one in the repository's `.venv`.
+
 ## Plugins
 
 A plugin is a file, `<name>.py`, that describes one app: its screens, its actions and what must not be pressed by
@@ -523,11 +540,12 @@ adb shell rm -r /data/local/tmp/android-session-ctl
 sample-app/tools/build.sh           # the sample app
 android-session-ctl install sample-app/app/build/outputs/apk/debug/app-debug.apk
 android-session-ctl --plugin-dir sample-app/automation plugin.sample greet Ada
+sample-app/sample-scripts/demo.sh <nickname>     # film a demo on that phone; erases the sample app's data
 ```
 
 | Path | Contents |
 |---|---|
 | `android_session_ctl/` | the command (`cli.py`), device actions (`driver.py`), `adb`, screen parsing, plugins, the helper's client |
 | `helper/Helper.java` | the program on the phone. Raise `VERSION` when you change it |
-| `sample-app/` | a small app and its plugin |
+| `sample-app/` | a small app, its plugin, and in `sample-scripts/` a script that [records](#recording) a demo of them |
 | `tests/` | tests with stand-ins for the phone |
