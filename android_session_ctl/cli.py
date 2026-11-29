@@ -14,6 +14,7 @@ from .adb import CtlError, connect, list_devices
 from .driver import Driver
 from .helper import Helper
 from .plugins import Plugins, add_plugin_dir, load_config, remove_plugin_dir, set_plugin_package
+from .recording import Journal, Recording
 from .ui import Element, describe_element
 
 USAGE = """Drive an app on a connected Android phone or emulator, from the shell.
@@ -36,6 +37,11 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
         criteria (repeatable, all must hold): --text S (part of a text), --id ID,
         --fragment Name (resumed, quick), --activity Name. Exit code 124 on timeout.
   android-session-ctl screenshot [path]
+  android-session-ctl record start [--session <id>] [--dir <folder>] [--time-limit <seconds>]
+  android-session-ctl record stop | status
+        a video of one phone's screen, and a JSON Lines file of the commands run on that phone meanwhile.
+        Both are named <session id>-<serial>-<time>, in the folder given or this one. The ID is --session,
+        else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s.
   android-session-ctl logs [--tag T]... [--grep S|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]
   android-session-ctl logs mark                   the device time, to pass to --since later
   android-session-ctl app <package>               installed version, debuggable, process id
@@ -156,7 +162,7 @@ def _first(args):
     return args[0] if args else None
 
 
-def _run(argv):
+def _run(argv, journal):
     options_for_all, rest = parse_global(argv)
     command = _first(rest)
     args = rest[1:]
@@ -202,7 +208,10 @@ def _run(argv):
 
     def connected():
         device = connect(wanted=options_for_all["device"])
-        return Driver(device, Helper(device), yes=options_for_all["yes"], guards_for=plugins.guards_for)
+        d = Driver(device, Helper(device), yes=options_for_all["yes"], guards_for=plugins.guards_for)
+        if command != "record":
+            journal.watch(d)
+        return d
 
     def driver():
         d = connected()
@@ -211,6 +220,7 @@ def _run(argv):
 
     if is_plugin:
         plugins.load(namespace)  # report a missing plugin before looking for a device
+        journal.hide(args[1:], needs_success=True)
         return out(plugins.invoke(namespace, args, driver()))
 
     if command == "status":
@@ -232,6 +242,24 @@ def _run(argv):
         takes = {"install": ["port"], "upgrade": ["force"], "start": ["idle_minutes", "port"]}
         helper = connected().helper
         return out(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
+    if command == "record":
+        usage = "record start [--session <id>] [--dir <folder>] [--time-limit <seconds>] | stop | status"
+        action = _first(args)
+        if action not in ("start", "stop", "status"):
+            raise CtlError(f"usage: {usage}")
+        spec = {"--session": "value", "--dir": "value", "--time-limit": "value"} if action == "start" else {}
+        options, positional = parse_options(args[1:], spec, f"record {action}")
+        if positional:
+            raise CtlError(f"usage: {usage}")
+        if action != "start":  # a recording can be collected from a locked phone
+            d = connected()
+            return out(getattr(Recording(d.device, d.cache_dir), action)())
+        limit = _number(options.get("time-limit"), "time-limit")
+        d = driver()
+        d.require_unlocked()
+        chosen = {} if limit is None else {"time_limit": limit}
+        recording = Recording(d.device, d.cache_dir)
+        return out(recording.start(session=options.get("session"), directory=options.get("dir"), **chosen))
     if command == "screen":
         return out(driver().screen(_first(args)))
     if command == "snapshot":
@@ -261,6 +289,7 @@ def _run(argv):
             target = _required(positional.pop(0) if positional else None, "type <target> <text>  |  type --focused <text>")
         if not positional:
             raise CtlError('type: no text given (pass "" to clear a field)')
+        journal.hide(positional)
         return out(driver().type(target, " ".join(positional), **options))
     if command == "press":
         return out(driver().press(*args))
@@ -337,20 +366,25 @@ def main(argv=None):
     """Run one command and return its exit status."""
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")  # whatever the locale says
+    argv = sys.argv[1:] if argv is None else argv
+    journal = Journal(argv)
+    code, error = 1, None
     try:
         try:
-            code = _run(sys.argv[1:] if argv is None else argv) or 0
+            code = _run(argv, journal) or 0
         except BrokenPipeError:
             raise
         except Exception as err:
-            out({"error": _message(err)})
+            error = _message(err)
+            code = err.exit_code if isinstance(err, CtlError) else 1
+            out({"error": error})
             if os.environ.get("ANDROID_SESSION_CTL_DEBUG"):
                 traceback.print_exc()
-            code = err.exit_code if isinstance(err, CtlError) else 1
         sys.stdout.flush()
-        return code
     except BrokenPipeError:  # the reader, such as `head`, has gone
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 1
+        code = 1
     except KeyboardInterrupt:
-        return 130
+        code, error = 130, "interrupted"
+    journal.finish(code, error)
+    return code

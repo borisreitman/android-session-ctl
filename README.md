@@ -79,6 +79,7 @@ android-session-ctl screenshot shot.png
 | `tap <x> <y>`, `swipe <x1> <y1> <x2> <y2> [ms]` | by coordinates |
 | `wait <criteria> [--gone] [--timeout s] [--interval ms]` | criteria below; exit code 124 on timeout |
 | `screenshot [path]` | PNG |
+| `record start`, `stop`, `status` | a [video of the screen](#recording), with the commands run meanwhile |
 | `logs [--tag T]... [--grep S\|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]` | logcat |
 | `logs mark` | the phone's time, to pass to `--since` later |
 | `app <package>` | installed version, debuggable, process id |
@@ -99,6 +100,54 @@ when its element has moved or changed since the snapshot.
 **A locked phone is an error.** Commands that look at or touch the screen, and plugin methods that do, fail at once if
 the phone is locked or its screen is off, also part way through a `wait`. `status` says which. `press wake` and
 `press sleep` always work, as do `logs`, `app`, `install` and `stop`.
+
+## Recording
+
+A recording is a video of one phone's screen, together with the history of the commands run on that phone while it was
+being made.
+
+```bash
+android-session-ctl record start --dir recordings
+android-session-ctl --plugin-dir sample-app/automation plugin.sample greet Ada
+android-session-ctl record status
+android-session-ctl record stop
+```
+
+Each phone has its own pair of files, linked by their name, which begins with the session ID:
+
+```
+recordings/<session id>-<serial>-<YYYYmmdd-HHMMSS>.mp4               the video, there after `stop`
+recordings/<session id>-<serial>-<YYYYmmdd-HHMMSS>.commands.jsonl    that phone's commands, written as they finish
+```
+
+**The session ID** links a recording to the work it shows. It is the first of: `--session <id>`,
+`$ANDROID_SESSION_CTL_SESSION`, or eight new random characters. Give several phones the same ID to group their
+recordings.
+
+**The history** has one JSON object on each line: a `start` line, which names the device and the video, a `command`
+line for each command, and a `stop` line.
+
+```json
+{"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "R5CTB1SXKRP", "click", "greet_button"], "exit": 0, "seconds": 0.9}
+```
+
+`at` is when the command began, in seconds from the start of the recording, by this computer's clock: roughly where to
+look in the video. A failed command also has its `error`.
+
+| | |
+|---|---|
+| Which commands | those of `android-session-ctl` that connect to this phone, failed ones too, except `record` itself. A plugin command is one line, with none for the steps inside it. Plain `adb` commands and touches by hand are not listed |
+| Length | at most 180 seconds (`--time-limit` for less). Later commands are not listed. `stop` is still needed to collect the video |
+| Where | `--dir`, else the current folder. `stop` writes there, whichever folder it is run from |
+| One at a time | one recording for each phone, open from `start` until `stop`. Several phones can record at once |
+| Locked phone | `start` fails; `stop` and `status` work |
+| If the copy fails | the video stays on the phone, and `record stop` can be run again |
+
+**Redaction.** In the history, what `type` was given reads `(redacted)` unless the field was seen not to be a password
+field, so `type --focused` is always redacted. A plugin method's arguments are redacted if it fails, or types into a
+password field. An error that goes with redacted text is redacted too. Text given any other way is not covered, such as
+a PIN that a plugin enters by tapping digits. **The video shows whatever was on the screen**, including notifications
+and the keyboard. It has no sound, and protected screens are black.
 
 ## Plugins
 
@@ -365,6 +414,7 @@ What an ordinary app on the phone could do, as tried with a test app on the A13:
 |---|---|
 | `ANDROID_SESSION_CTL_DEVICE`, `ANDROID_SERIAL` | which device |
 | `ANDROID_SESSION_CTL_PLUGINS` | plugin folders, separated like `PATH` |
+| `ANDROID_SESSION_CTL_SESSION` | the session ID in a [recording](#recording)'s file names |
 | `ANDROID_SESSION_CTL_CONFIG_DIR` | default `~/.config/android-session-ctl`: plugin path, application ids, the helper key, each phone's port |
 | `ANDROID_SESSION_CTL_CACHE_DIR` | default `~/.cache/android-session-ctl`: snapshot refs, helper builds and state |
 | `ANDROID_SESSION_CTL_DEBUG` | print stack traces |

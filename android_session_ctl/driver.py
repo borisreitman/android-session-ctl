@@ -143,6 +143,7 @@ class Driver:
         self.yes = yes
         self.guards_for = guards_for or (lambda package: [])
         self.cache_dir = Path(cache_dir) if cache_dir else cache_directory()
+        self.typed_plain = []  # for each `type`: whether its field was seen not to be a password field
 
     def shell(self, command_line, **options):
         return self.device.shell(command_line, **options)
@@ -386,6 +387,7 @@ class Driver:
     def type(self, target, text, append=False, submit=False, only=None):
         """Type into a field (replacing its contents unless `append`), or into the focused one when target is None.
         The helper sets a named field's text directly, in any characters."""
+        self.typed_plain.append(False)
         direct = target is not None
         if not direct:
             input_text_chunks(text)  # fail before touching anything
@@ -398,6 +400,7 @@ class Driver:
                 return ui, element, element.center
 
             field, _ = self.touch(look)
+            self.typed_plain[-1] = not field.password
             time.sleep(0.3)
         self.require_front(only)  # keys go to whatever is in front by now
         done = None
