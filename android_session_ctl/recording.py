@@ -166,6 +166,21 @@ class Recording:
             result["note"] = "The recorder has ended. Run `record stop` to collect the video."
         return result
 
+    def annotate(self, text, issued=None):
+        """Add a note to the history, for whoever reads it, as of when it was `issued` (a `time.time()`; now if not
+        said). Nothing is asked of the phone."""
+        if not text.strip():
+            raise CtlError("An annotation needs some text")
+        state = self.load()
+        if not state:
+            raise CtlError(f"No recording on {self.device.serial}. Start one with `record start`.")
+        issued = time.time() if issued is None else issued
+        if issued - state["started"] > state["timeLimit"]:
+            raise CtlError("The recording reached its time limit; this annotation is not in it. Run `record stop`.")
+        at = round(max(0, issued - state["started"]), 1)
+        _append(state["history"], {"event": "annotation", "at": at, "time": _timestamp(issued), "text": text})
+        return {"annotated": text, "at": at, "commands": state["history"]}
+
     def stop(self):
         """Stop the recorder if it still runs, and move the video here. If the transfer fails, `stop` can be repeated."""
         state = self.load()

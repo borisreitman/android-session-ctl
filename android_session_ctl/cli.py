@@ -48,6 +48,9 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
         each with what it printed (so `text` or `snapshot` records what was on the screen).
         Both are named <session id>-<nickname>-<time>, in the folder given or this one. The ID is --session,
         else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s.
+  android-session-ctl recording-annotation <text>
+        add a note to the history of the recording open on the phone, such as "Now, fill in the name", for
+        whoever reads it. It does nothing else.
   android-session-ctl logs [--tag T]... [--grep S|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]
   android-session-ctl logs mark                   the device time, to pass to --since later
   android-session-ctl app <package>               installed version, debuggable, process id
@@ -294,7 +297,7 @@ def _run(argv, journal):
         device = connect(wanted=options_for_all["device"], nicknames=registry.nicknames())
         registry.require(device.serial)  # no device is used without its definition
         d = Driver(device, Helper(device), yes=options_for_all["yes"], guards_for=plugins.guards_for)
-        if command != "record":
+        if command not in ("record", "recording-annotation"):  # they write to the history themselves
             journal.watch(d)
         return d
 
@@ -346,6 +349,10 @@ def _run(argv, journal):
         recording = Recording(d.device, d.cache_dir)
         nickname, _ = Devices().require(d.device.serial)
         return show(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
+    if command == "recording-annotation":
+        text = _required(" ".join(args), "recording-annotation <text>")
+        d = connected()  # a note needs neither the helper nor an unlocked phone
+        return show(Recording(d.device, d.cache_dir).annotate(text, issued=journal.began))
     if command == "screen":
         return show(driver().screen(_first(args)))
     if command == "snapshot":

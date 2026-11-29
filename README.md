@@ -142,6 +142,7 @@ android-session-ctl screenshot shot.png
 | `wait <criteria> [--gone] [--timeout s] [--interval ms]` | criteria below; exit code 124 on timeout |
 | `screenshot [path]` | PNG |
 | `record start`, `stop`, `status` | a [video of the screen](#recording), with the commands run meanwhile |
+| `recording-annotation <text>` | a [note](#annotations) in the open recording's history |
 | `logs [--tag T]... [--grep S\|/regex/] [--since MARK] [--package P] [--crash] [--limit N] [--text]` | logcat |
 | `logs mark` | the phone's time, to pass to `--since` later |
 | `app <package>` | installed version, debuggable, process id |
@@ -170,6 +171,7 @@ being made.
 
 ```bash
 android-session-ctl record start --dir recordings
+android-session-ctl recording-annotation "Test greeting someone by name"
 android-session-ctl --plugin-dir sample-app/automation plugin.sample greet Ada
 android-session-ctl record status
 android-session-ctl record stop
@@ -190,7 +192,7 @@ digits, `.`, `_` and `-` become `_`.
 recordings.
 
 **The history** has one JSON object on each line: a `start` line, which names the device and the video, a `command`
-line for each command, and a `stop` line.
+line for each command, an [`annotation`](#annotations) line for each note, and a `stop` line.
 
 ```json
 {"event": "command", "at": 2.4, "time": "2026-11-29T15:30:02.400-06:00", "argv": ["-d", "a13", "text"], "exit": 0, "seconds": 0.8, "output": ["Sample Home", "Ada", "GREET", "Hello, Ada!"]}
@@ -206,11 +208,11 @@ method returns.
 
 | | |
 |---|---|
-| Which commands | those of `android-session-ctl` that connect to this phone, failed ones too, except `record` itself. A plugin command is one line, with none for the steps inside it. Plain `adb` commands and touches by hand are not listed |
+| Which commands | those of `android-session-ctl` that connect to this phone, failed ones too, except `record` itself and [`recording-annotation`](#annotations). A plugin command is one line, with none for the steps inside it. Plain `adb` commands and touches by hand are not listed |
 | Length | at most 180 seconds (`--time-limit` for less). Later commands are not listed. `stop` is still needed to collect the video |
 | Where | `--dir`, else the current folder. `stop` writes there, whichever folder it is run from |
 | One at a time | one recording for each phone, open from `start` until `stop`. Several phones can record at once |
-| Locked phone | `start` fails; `stop` and `status` work |
+| Locked phone | `start` fails; `stop`, `status` and `recording-annotation` work |
 | If the copy fails | the video stays on the phone, and `record stop` can be run again |
 
 **Redaction.** In the history, what `type` was given reads `(redacted)` unless the field was seen not to be a password
@@ -220,6 +222,30 @@ not covered, such as a PIN that a plugin enters by tapping digits. **Outputs are
 texts, log lines, whatever a plugin returns. Password fields read `(password)` in screen output, as always. **The video
 shows whatever was on the screen**, including notifications and the keyboard. It has no sound, and protected screens are
 black.
+
+### Annotations
+
+A note in the history, to say what comes next or why, for whoever reads it. It does nothing else.
+
+```bash
+android-session-ctl recording-annotation "Now, test filling an input field"
+```
+
+```json
+{"event": "annotation", "at": 5.1, "time": "2026-11-29T15:30:05.100-06:00", "text": "Now, test filling an input field"}
+```
+
+- The text is free form. Several words are joined with spaces; put `--` before text that holds an option's name, such as
+  `--yes`.
+- It goes into the history only, not the video, and only that of the phone it names.
+- It needs a recording open on the phone, within its time limit, and fails otherwise. The phone must be connected, but
+  may be locked, and the helper is not used.
+- There can be any number of notes. Each is written at once, so it stands between the commands run before and after it.
+  A command still running when a note is added comes after it, since a command's line is written as it finishes; `at`
+  gives the order in which they began.
+- `at` is when the note was issued, in seconds from the start of the recording. `record stop` does not count notes among
+  the commands.
+- **It is never redacted.** Do not put passwords or keys in it.
 
 ## Plugins
 
@@ -316,8 +342,8 @@ CLI --adb forward (the phone's port)--> helper, already connected --> dump, tap,
 ```
 
 **It is required.** Every command that drives a phone first makes sure the helper answers, and fails if it cannot. Only
-`devices`, `register-device`, `registered-devices`, `help`, `helper ...`, the `plugin-...` commands, a plugin's `help`
-and `record stop` or `status` work without it. There is no fallback to
+`devices`, `register-device`, `registered-devices`, `help`, `helper ...`, the `plugin-...` commands, a plugin's `help`,
+`recording-annotation` and `record stop` or `status` work without it. There is no fallback to
 `uiautomator dump`.
 
 ```bash

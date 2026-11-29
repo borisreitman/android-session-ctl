@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -139,6 +140,22 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(CtlError, "--time-limit"):
                 self.start(time_limit=bad)
 
+    def test_annotations_go_into_the_history_of_an_open_recording(self):
+        with self.assertRaisesRegex(CtlError, "No recording"):
+            self.recording.annotate("too early")
+        commands = self.start(time_limit=60)["commands"]
+        with self.assertRaisesRegex(CtlError, "needs some text"):
+            self.recording.annotate("  ")
+        added = self.recording.annotate("Now, test a button")
+        self.assertEqual((added["annotated"], added["commands"]), ("Now, test a button", commands))
+        entry = history(commands)[-1]
+        self.assertEqual((entry["event"], entry["text"], entry["at"]), ("annotation", "Now, test a button", added["at"]))
+        with mock.patch("android_session_ctl.recording.time.time", return_value=time.time() + 61):
+            with self.assertRaisesRegex(CtlError, "time limit"):
+                self.recording.annotate("too late")
+        self.assertEqual(self.recording.stop()["count"], 0, "a note is not a command")
+        self.assertEqual([e["event"] for e in history(commands)], ["start", "annotation", "stop"])
+
     def test_session_ids(self):
         env = {"ANDROID_SESSION_CTL_SESSION": "mine"}
         self.assertEqual(session_id("given", env), "given")
@@ -218,6 +235,44 @@ class Plugin:
         self.assertEqual([(e["argv"], e["exit"]) for e in entries], [(["click", "pin"], 0), (["click", "nothing"], 1)])
         self.assertIn("Not on screen", entries[1]["error"])
         self.assertGreaterEqual(entries[0]["at"], 0)
+
+    def test_an_annotation_is_one_line_of_its_own(self):
+        def no_helper(device):  # a note must not need it
+            made = self.helper(device)
+            made.require = lambda: self.fail("the helper was asked for")
+            return made
+
+        code, output = self.command("record", "start", "--session", "s1", "--dir", self.folder)
+        self.assertEqual(code, 0, output)
+        with mock.patch("android_session_ctl.cli.Helper", no_helper):
+            code, output = self.command("recording-annotation", "Test", "pressing", "--", "--yes")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.command("recording-annotation")[0], 1)
+        result = json.loads(self.command("record", "stop")[1])
+        self.assertEqual(result["count"], 0)
+        entries = history(result["commands"])[1:-1]
+        self.assertEqual([(e["event"], e["text"]) for e in entries], [("annotation", "Test pressing --yes")])
+
+    def test_annotations_stand_among_the_commands_where_they_were_issued(self):
+        self.assertEqual(self.command("record", "start", "--session", "s1", "--dir", self.folder)[0], 0)
+        steps = [
+            ("recording-annotation", "first"),
+            ("text",),
+            ("recording-annotation", "second"),
+            ("recording-annotation", "third"),
+            ("click", "nothing"),
+            ("recording-annotation", "last"),
+        ]
+        for step in steps:
+            self.command(*step)
+        result = json.loads(self.command("record", "stop")[1])
+        self.assertEqual(result["count"], 2)
+        entries = history(result["commands"])[1:-1]
+        self.assertEqual(
+            [e.get("text") or e["argv"][0] for e in entries], ["first", "text", "second", "third", "click", "last"]
+        )
+        self.assertEqual([e["at"] for e in entries], sorted(e["at"] for e in entries))
+        self.assertEqual([e["time"] for e in entries], sorted(e["time"] for e in entries))
 
     def test_what_a_command_printed_is_kept(self):
         entries, _ = self.recorded(
