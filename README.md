@@ -10,6 +10,14 @@ plugin offers "greet Ada" or "open settings".
 - **A [resident helper](#resident-helper)** on the phone looks at the screen, taps and sets text. The tool does not work
   without it.
 
+## License
+
+This project is **[GNU GPL v3](LICENSE) or later**.
+
+It can read whatever is on your phone's screen, tap and type. The GPL keeps distributed changes open, so you can always
+inspect the code that drives your phone. The resident helper is built on your computer from its source,
+[`helper/Helper.java`](helper/Helper.java).
+
 ## Requirements
 
 - Python 3.10 or later, on macOS or Linux. One package, `cryptography`, goes into the repository's `.venv`. The
