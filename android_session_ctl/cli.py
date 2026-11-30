@@ -43,11 +43,14 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
         --fragment Name (resumed, quick), --activity Name. Exit code 124 on timeout.
   android-session-ctl screenshot [path]
   android-session-ctl record start [--session <id>] [--dir <folder>] [--time-limit <seconds>]
+        [--idle-timeout <seconds>]
   android-session-ctl record stop | status
         a video of one phone's screen, and a JSON Lines file of the commands run on that phone meanwhile,
         each with what it printed (so `text` or `snapshot` records what was on the screen).
         Both are named <session id>-<nickname>-<time>, in the folder given or this one. The ID is --session,
-        else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s.
+        else $ANDROID_SESSION_CTL_SESSION, else a new one. At most 180 s. The helper stops it after 10 s
+        without a command (--idle-timeout, from 5). A phone holds at most one video:
+        `start`, and each start of the helper, removes any that was never collected.
   android-session-ctl recording-annotation <text>
         add a note to the history of the recording open on the phone, such as "Now, fill in the name", for
         whoever reads it. It does nothing else.
@@ -331,28 +334,35 @@ def _run(argv, journal):
         helper = connected().helper
         return show(getattr(helper, action)(**{name: values[name] for name in takes.get(action, [])}))
     if command == "record":
-        usage = "record start [--session <id>] [--dir <folder>] [--time-limit <seconds>] | stop | status"
+        usage = "record start [--session <id>] [--dir <folder>] [--time-limit <s>] [--idle-timeout <s>] | stop | status"
         action = _first(args)
         if action not in ("start", "stop", "status"):
             raise CtlError(f"usage: {usage}")
-        spec = {"--session": "value", "--dir": "value", "--time-limit": "value"} if action == "start" else {}
+        start_spec = {"--session": "value", "--dir": "value", "--time-limit": "value", "--idle-timeout": "value"}
+        spec = start_spec if action == "start" else {}
         options, positional = parse_options(args[1:], spec, f"record {action}")
         if positional:
             raise CtlError(f"usage: {usage}")
-        if action != "start":  # a recording can be collected from a locked phone
+        if action == "status":  # looking does not keep a recording from being idle
             d = connected()
-            return show(getattr(Recording(d.device, d.cache_dir), action)())
-        limit = _number(options.get("time-limit"), "time-limit")
+            return show(Recording(d.device, d.cache_dir).status())
+        if action == "stop":  # a recording can be collected from a locked phone
+            d = connected()
+            with d.helper.kept_awake():  # so that the helper does not stop it too, meanwhile
+                return show(Recording(d.device, d.cache_dir).stop())
+        given = {"time_limit": "time-limit", "idle_timeout": "idle-timeout"}
+        chosen = {name: _number(options[flag], flag) for name, flag in given.items() if flag in options}
         d = driver()
         d.require_unlocked()
-        chosen = {} if limit is None else {"time_limit": limit}
         recording = Recording(d.device, d.cache_dir)
         nickname, _ = Devices().require(d.device.serial)
-        return show(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
+        with d.helper.kept_awake():  # the idle time counts from when it has started
+            return show(recording.start(nickname, session=options.get("session"), directory=options.get("dir"), **chosen))
     if command == "recording-annotation":
         text = _required(" ".join(args), "recording-annotation <text>")
-        d = connected()  # a note needs neither the helper nor an unlocked phone
-        return show(Recording(d.device, d.cache_dir).annotate(text, issued=journal.began))
+        d = connected()  # a note needs neither a working helper nor an unlocked phone
+        with d.helper.kept_awake():
+            return show(Recording(d.device, d.cache_dir).annotate(text, issued=journal.began))
     if command == "screen":
         return show(driver().screen(_first(args)))
     if command == "snapshot":

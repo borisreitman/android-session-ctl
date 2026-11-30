@@ -12,6 +12,7 @@
 //   CLI:    {"request": <the request, as a string of JSON>, "signature": over "cli", both nonces and that string}
 //   helper: {"ok": true, ...} or {"ok": false, "code": ..., "error": ...}
 // Operations: ping, dump, changed, tap, set-text, stop.
+// When nothing has been asked for a while, it stops the screen recording, and later leaves.
 //
 // UI Automation is reached through Android's internal classes, by reflection, as `uiautomator` itself does.
 package com.androidsessionctl;
@@ -56,6 +57,7 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -64,7 +66,7 @@ import java.util.regex.Pattern;
 
 public final class Helper {
     /** Raise this with every change here; the CLI reads it from this line and warns when the phone's is older. */
-    static final int VERSION = 2;
+    static final int VERSION = 3;
 
     /** The computer's public key, put here when the helper is built for it (android_session_ctl/helper.py). */
     static final String CLI_KEY = "";
@@ -96,7 +98,7 @@ public final class Helper {
     };
     private long dumpCount;
 
-    // For the idle exit. Guarded by `events`.
+    // For what is done when idle. Guarded by `events`.
     private int busy;
     private long lastUse = SystemClock.uptimeMillis();
 
@@ -145,7 +147,7 @@ public final class Helper {
         Helper helper = new Helper(automation, own.getPrivate(), cli);
         automation.setOnAccessibilityEventListener(event -> helper.noteEvent());
         writePrivate(DIR + "/helper.pub", Base64.getEncoder().encodeToString(own.getPublic().getEncoded()));
-        helper.exitWhenIdle(idleMinutes * 60_000);
+        helper.watchForIdleness(idleMinutes * 60_000);
         System.out.println("helper " + VERSION + " ready, pid " + Process.myPid());
 
         while (true) {
@@ -519,16 +521,19 @@ public final class Helper {
         }
     }
 
-    /** Free UI Automation for other tools when nobody has asked for anything for a while. */
-    private void exitWhenIdle(long limit) {
+    /**
+     * When nobody has asked for anything for a while: stop the recording, and, after `limit` ms, free UI Automation for
+     * other tools by leaving. It does not leave while a recording is being made.
+     */
+    private void watchForIdleness(long limit) {
         Thread watch = new Thread(() -> {
             while (true) {
-                SystemClock.sleep(Math.min(limit, 5000));
-                boolean idle;
+                SystemClock.sleep(Math.min(limit, 1000));
+                long quiet;
                 synchronized (events) {
-                    idle = busy == 0 && SystemClock.uptimeMillis() - lastUse >= limit;
+                    quiet = busy == 0 ? SystemClock.uptimeMillis() - lastUse : 0;
                 }
-                if (idle) {
+                if (!stopIdleRecordings(quiet) && quiet >= limit) {
                     System.out.println("idle, leaving");
                     exit();
                 }
@@ -536,6 +541,54 @@ public final class Helper {
         });
         watch.setDaemon(true);
         watch.start();
+    }
+
+    /**
+     * Stop each recording whose idle limit this quiet has reached. The CLI starts `screenrecord` itself, and writes the
+     * limit, in seconds, in a file beside the video. During a recording, it is heard from for as long as a command runs.
+     * True while one is being made.
+     */
+    private static boolean stopIdleRecordings(long quiet) {
+        File[] limits = new File(DIR).listFiles((dir, name) -> name.startsWith("recording-") && name.endsWith(".mp4.idle"));
+        boolean running = false;
+        if (limits == null) return running;
+        for (File limit : limits) {
+            try {
+                String video = limit.getPath().substring(0, limit.getPath().length() - ".idle".length());
+                int pid = recorderOf(video);
+                if (pid == 0) continue;
+                running = true;
+                long seconds = Long.parseLong(new String(Files.readAllBytes(limit.toPath()), StandardCharsets.UTF_8).trim());
+                // The mark tells the CLI why it ended. Signalled once only: a second signal would end the recorder before
+                // it has finished the file.
+                if (quiet >= seconds * 1000 && new File(video + ".idled").createNewFile()) {
+                    System.out.println("idle, stopping " + video);
+                    Os.kill(pid, OsConstants.SIGINT);
+                }
+            } catch (Exception e) {
+                System.err.println("checking a recording failed: " + e);
+            }
+        }
+        return running;
+    }
+
+    /** The process id of the `screenrecord` writing this file, or 0. */
+    private static int recorderOf(String video) {
+        File[] processes = new File("/proc").listFiles();
+        if (processes == null) return 0;
+        for (File process : processes) {
+            if (!process.getName().matches("\\d+")) continue;
+            try {
+                byte[] line = Files.readAllBytes(new File(process, "cmdline").toPath());
+                String[] words = new String(line, StandardCharsets.UTF_8).split("\0");
+                if (words[0].endsWith("screenrecord") && Arrays.asList(words).contains(video)) {
+                    return Integer.parseInt(process.getName());
+                }
+            } catch (IOException gone) {
+                // it has ended, or is another user's
+            }
+        }
+        return 0;
     }
 
     private void exit() {

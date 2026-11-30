@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -128,8 +129,12 @@ class FakePhone:
         self.running, self.starts, self.installed = running, starts, installed
         self.spawned = self.killed = 0
         self.forwards = []
+        self.left = []  # recordings left on the phone
 
     def shell(self, command, **options):
+        if command.startswith("for p in $(pidof screenrecord)"):
+            left, self.left = self.left, []
+            return "".join(f"{file}\n" for file in left)
         if command.startswith("pidof"):
             return "42\n" if self.running else ""
         if "kill -9" in command:
@@ -195,6 +200,37 @@ class Client(unittest.TestCase):
                     request()
                 self.assertNotIn("may or may not", str(caught.exception))
             self.assertEqual((state.spawned, asked), (0, []))
+
+    def test_during_a_recording_it_hears_from_a_command_until_the_end(self):
+        helper, state, _, _ = client(self, running=True)
+        heard = []
+        send = helper.send
+        helper.send = lambda *args: heard.append(args[3]["op"]) or send(*args)
+        with helper.kept_awake(every=0.01):
+            end = time.monotonic() + 5
+            while len(heard) < 4 and time.monotonic() < end:
+                time.sleep(0.01)
+        self.assertGreaterEqual(len(heard), 5, "at the start, while it runs, and at the end")
+        self.assertEqual((set(heard), state.spawned), ({"ping"}, 0))
+
+    def test_keeping_it_awake_never_starts_it(self):
+        for options in ({}, {"running": True, "stopped": True}):
+            helper, state, asked, _ = client(self, **options)
+            with helper.kept_awake(every=0.01):
+                pass
+            self.assertEqual((state.spawned, asked), (0, []))
+
+    def test_a_start_removes_the_recordings_left_on_the_phone(self):
+        helper, state, _, warnings = client(self)
+        state.left = ["/data/recording-s1-a.mp4", "/data/recording-s1-a.mp4.log"]
+        helper.require()
+        self.assertEqual((state.left, state.spawned), ([], 1))
+        self.assertEqual(warnings, ["removed from the phone, never collected: s1-a.mp4"])
+
+        state.left = ["/data/recording-s2-a.mp4"]
+        helper.ready = False
+        helper.require()  # it is running, so this starts nothing
+        self.assertEqual(len(state.left), 1)
 
     def test_one_that_is_down_is_started_on_the_same_port_each_time(self):
         helper, state, asked, _ = client(self)

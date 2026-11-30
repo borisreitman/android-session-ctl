@@ -94,6 +94,9 @@ class FakeHelper:
     def changed(self, after, timeout_ms):
         return None
 
+    def kept_awake(self):
+        return contextlib.nullcontext()
+
 
 def make_driver(case, **options):
     device = FakeDevice()

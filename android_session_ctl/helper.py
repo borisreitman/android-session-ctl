@@ -8,6 +8,7 @@ Timeouts are in seconds here; those inside a request to the helper are in millis
 """
 
 import base64
+import contextlib
 import hashlib
 import itertools
 import json
@@ -18,6 +19,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -30,6 +32,7 @@ from .adb import CtlError, run, sdk_roots, write_private
 from .devices import Devices
 from .driver import cache_directory
 from .plugins import config_directory
+from .recording import clear_recordings
 
 SOURCE = Path(__file__).resolve().parent.parent / "helper" / "Helper.java"
 CLASS = "com.androidsessionctl.Helper"
@@ -42,6 +45,7 @@ PORT = 8767  # the first phone's, on this computer; the browser and Windows tool
 PORTS = 20  # how many ports that cannot be had are passed over, in finding a new phone one
 PROCESS = "asc_helper"
 IDLE_MINUTES = 10
+SIGN_OF_LIFE = 3  # seconds between those of a command run during a recording
 INSTALL = "Run `android-session-ctl helper install`."
 
 # set-text answers meaning "not this way", with nothing changed on the phone
@@ -380,6 +384,10 @@ class Helper:
             time.sleep(0.2)
 
     def spawn(self):
+        # At each start, after a restart of the phone say: no video stays there for lack of a `record stop`.
+        removed = clear_recordings(self.device)
+        if removed:
+            self.warn(f"removed from the phone, never collected: {', '.join(removed)}")
         minutes = int(self.load().get("idleMinutes") or IDLE_MINUTES)
         # Detached, so that it outlives this adb command. Only the last command may be put in the background:
         # a backgrounded `a && b` keeps adb's output open, and adb waits for it.
@@ -420,6 +428,41 @@ class Helper:
             age = "old" if version < expected else "newer than this CLI"
             force = " --force" if version > expected else ""
             self.warn(f"the helper on the phone is {age} (version {version}, expected {expected}); run `helper upgrade{force}`")
+
+    # ---- for a recording -------------------------------------------------------
+
+    @contextlib.contextmanager
+    def kept_awake(self, every=SIGN_OF_LIFE):
+        """While inside, the helper hears from this command every `every` seconds, and once more at the end, so that it
+        does not take the recording for idle. This never starts a helper."""
+        if not self.load().get("stopped"):
+            try:
+                self.attach()
+            except CtlError:
+                pass  # the command says so itself, if it needs the helper
+
+        def ping():
+            link = self.link  # none until a helper has answered, which may be part way through the command
+            if link:
+                try:
+                    self.request(link, {"op": "ping"}, 2)
+                except Exception:
+                    pass
+
+        done = threading.Event()
+
+        def keep():
+            while not done.wait(every):
+                ping()
+
+        thread = threading.Thread(target=keep, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+            ping()  # the idle time counts from here
 
     # ---- for the driver ------------------------------------------------------
     # Each starts the helper if need be, and raises CtlError when it cannot be used.

@@ -36,7 +36,13 @@ class Phone(FakeDevice):
         self.pull_fails = False
 
     def shell(self, command, **options):
+        if command.startswith("for p in $(pidof screenrecord)"):
+            if self.recorder:
+                return "busy\n"
+            left, self.files = list(self.files), {}
+            return "".join(f"{file}\n" for file in left)
         if "nohup screenrecord" in command:
+            self.launched = command
             file = re.search(r"--time-limit \d+ (\S+) >", command)[1]
             if self.starts:
                 self.recorder, self.files[file] = file, VIDEO
@@ -139,6 +145,42 @@ class Lifecycle(unittest.TestCase):
         for bad in (0, 181, 1.5):
             with self.assertRaisesRegex(CtlError, "--time-limit"):
                 self.start(time_limit=bad)
+
+    def idle_stop(self):
+        """What the helper does to a recording that has been idle."""
+        self.phone.files[f"{self.phone.recorder}.idled"] = b""
+        self.phone.recorder = None
+
+    def test_one_stopped_for_being_idle_says_so_and_takes_no_more_notes(self):
+        started = self.start(idle_timeout=20)
+        self.assertEqual(started["idleTimeout"], 20)
+        self.assertIn("echo 20 >", self.phone.launched)
+        self.idle_stop()
+        self.assertIn("after being idle", self.recording.status()["note"])
+        with self.assertRaisesRegex(CtlError, "after being idle"):
+            self.recording.annotate("too late")
+        self.assertEqual(self.recording.stop()["ended"], "idle")
+        self.assertEqual(self.phone.files, {}, "nothing is left on the phone")
+        for bad in (4, 181, 7.5):
+            with self.assertRaisesRegex(CtlError, "--idle-timeout"):
+                self.start(session="s2", idle_timeout=bad)
+
+    def test_recordings_cannot_pile_up_on_the_phone(self):
+        first = self.start()
+        self.assertNotIn("removedFromPhone", first)
+        # Another computer, or this one with its cache lost, knows nothing of that recording.
+        other = Recording(self.phone, temp(self, "other"))
+        options = {"nickname": "desk phone", "session": "s2", "directory": self.folder}
+        with self.assertRaisesRegex(CtlError, "Another recording.*is running"):
+            other.start(**options)
+        self.assertEqual(len(self.phone.files), 1, "the one being recorded is left alone")
+        self.assertEqual(other.status(), {"recording": False})
+
+        self.phone.recorder = None  # it ended, and nobody collected it
+        self.assertEqual(other.start(**options)["removedFromPhone"], [Path(first["video"]).name])
+        self.assertEqual(len(self.phone.files), 1)
+        with self.assertRaisesRegex(CtlError, "no video on the phone"):
+            self.recording.stop()
 
     def test_annotations_go_into_the_history_of_an_open_recording(self):
         with self.assertRaisesRegex(CtlError, "No recording"):
@@ -287,6 +329,19 @@ class Plugin:
         self.assertEqual(plugin["output"]["fields"][0]["id"], "name")
         self.assertNotIn("output", failed)
         self.assertNotIn("1234", json.dumps(entries), "the password field's text")
+
+    def test_a_command_after_an_idle_stop_is_not_listed(self):
+        self.assertEqual(self.command("record", "start", "--session", "s1", "--dir", self.folder)[0], 0)
+        self.command("text")
+        self.phone.files[f"{self.phone.recorder}.idled"] = b""
+        self.phone.recorder = None
+        warned = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with contextlib.redirect_stderr(warned):
+            self.command("text")
+        warned.seek(0)
+        self.assertIn("after being idle", warned.read())
+        result = json.loads(self.command("record", "stop")[1])
+        self.assertEqual((result["count"], result["ended"]), (1, "idle"))
 
     def test_text_that_looks_like_a_history_line_is_not_counted_as_one(self):
         self.phone.xml = XML.replace('text="OK"', 'text="&quot;event&quot;: &quot;command&quot;&#8232;x"')

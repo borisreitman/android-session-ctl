@@ -222,8 +222,10 @@ method returns.
 | Length | at most 180 seconds (`--time-limit` for less). Later commands are not listed. `stop` is still needed to collect the video |
 | Where | `--dir`, else the current folder. `stop` writes there, whichever folder it is run from |
 | One at a time | one recording for each phone, open from `start` until `stop`. Several phones can record at once |
+| Idle | the [helper](#resident-helper) stops the recording after 10 s without a command (`--idle-timeout`, from 5 to 180). A command counts for as long as it runs, and so does a note; `record status` and plain `adb` do not. `stop` then reports `"ended": "idle"`, and later commands are not listed |
+| Space on the phone | at most one video. `stop` removes it once copied. `start` first removes any left there, listed as `removedFromPhone`, even one another computer has yet to collect; it fails while one is still being recorded. A start of the [helper](#resident-helper), as after a restart of the phone or its idle exit, removes them too, with a warning |
 | Locked phone | `start` fails; `stop`, `status` and `recording-annotation` work |
-| If the copy fails | the video stays on the phone, and `record stop` can be run again |
+| If the copy fails | the video stays on the phone, and `record stop` can be run again, until it is removed to save space (below) |
 
 **Redaction.** In the history, what `type` was given reads `(redacted)` unless the field was seen not to be a password
 field, so `type --focused` is always redacted. A plugin method's arguments are redacted if it fails, or types into a
@@ -248,8 +250,9 @@ android-session-ctl recording-annotation "Now, test filling an input field"
 - The text is free form. Several words are joined with spaces; put `--` before text that holds an option's name, such as
   `--yes`.
 - It goes into the history only, not the video, and only that of the phone it names.
-- It needs a recording open on the phone, within its time limit, and fails otherwise. The phone must be connected, but
-  may be locked, and the helper is not used.
+- It needs a recording open on the phone, within its time limit and not stopped for being idle, and fails otherwise. The
+  phone must be connected, but may be locked. A running helper hears of it, so the idle time starts again; it is not
+  needed, and not started.
 - There can be any number of notes. Each is written at once, so it stands between the commands run before and after it.
   A command still running when a note is added comes after it, since a command's line is written as it finishes; `at`
   gives the order in which they began.
@@ -425,6 +428,10 @@ The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
 | `set-text` | sets the text of the focused field, if it is the one named and is editable |
 | `stop` | exits |
 
+It also stops a [recording](#recording) when no request has come for the recording's idle timeout. While a command runs
+during a recording, it sends a `ping` every 3 s. A helper that is stopped or killed cannot do this; the recording then
+ends at its time limit.
+
 ### How it looks, taps and types
 
 | | |
@@ -470,12 +477,14 @@ The phone's side has no port. On every phone the helper listens on a local socke
   fails and says so.
 - Copying it to the phone is always explicit (`install`, `upgrade`). A command warns when the version on the phone is
   not the expected one.
+- **Every start removes the [recordings](#recording) left on the phone**, except one still being made. Collect a video
+  with `record stop` first.
 
 ### When it exits
 
 | When | What happens |
 |---|---|
-| **Idle** for 10 minutes | it disconnects from UI Automation and exits. `helper start --idle <minutes>` sets another limit, remembered for that phone |
+| **Idle** for 10 minutes | it disconnects from UI Automation and exits. `helper start --idle <minutes>` sets another limit, remembered for that phone. It stays while a [recording](#recording) is being made |
 | `helper stop` | it is asked to exit, and killed if it is still there about 3 s later. Commands fail until `helper start` |
 | `helper upgrade`, `install`, `start --idle` | any running helper is killed, and a new one started |
 | It does not start, or hangs | the command kills it |
