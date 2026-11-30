@@ -268,6 +268,28 @@ driven by many commands, with an annotation before each part. Some commands are 
 sample-app/sample-scripts/demo.sh <nickname> [<output folder>]
 ```
 
+The demo is a chain of smaller scripts in the same folder. `demo.sh` starts the recording, adds the notes and runs
+them in this order. Each can also be run by itself, as `<script> <nickname> ...`, from any directory.
+
+| Script | Arguments after the nickname | Starts on | What it does |
+|---|---|---|---|
+| `restart_app.sh` | | anywhere | starts the app afresh; run before the recording |
+| `check_app.sh` | | anywhere | checks the phone, the helper and the app, and restarts it |
+| `greet_by_hand.sh` | | home | fills the name and presses Greet, by ref, id and text |
+| `load_items.sh` | `<screenshot folder>` | home | waits for slow loading, with refusals and a timeout |
+| `open_settings.sh` | | home | opens Settings by coordinates, checks a stale ref; ends on Settings |
+| `check_guards.sh` | | Settings | checks that Erase data is guarded; ends on home |
+| `use_plugin.sh` | `<screenshot folder> [<log mark>]` | any app screen | the same app through its plugin, the erase and the logs |
+
+So parts can be combined for a shorter task:
+
+```bash
+cd sample-app/sample-scripts
+./restart_app.sh s22 && ./open_settings.sh s22 && ./check_guards.sh s22
+```
+
+`common.sh` holds what they share.
+
 - It needs `bash`, and a registered, unlocked phone with the resident helper and the sample app on it.
 - **It erases the sample app's saved data.**
 - The video and its history go to the output folder, `~/Movies/android-session-ctl` unless given, and two screenshots to
