@@ -13,7 +13,7 @@
 //   helper: {"ok": true, ...} or {"ok": false, "code": ..., "error": ...}
 // Operations: ping, dump, changed, tap, set-text, stop.
 // When nothing has been asked for a while, it stops the screen recording, and later leaves.
-// When it starts and before it leaves, it removes the temporary files that plugins put on the phone.
+// When it starts and before it leaves, it removes the temporary pictures and files put on the phone.
 //
 // UI Automation is reached through Android's internal classes, by reflection, as `uiautomator` itself does.
 package com.androidsessionctl;
@@ -58,9 +58,11 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -68,15 +70,16 @@ import java.util.regex.Pattern;
 
 public final class Helper {
     /** Raise this with every change here; the CLI reads it from this line and warns when the phone's is older. */
-    static final int VERSION = 4;
+    static final int VERSION = 5;
 
     /** The computer's public key, put here when the helper is built for it (android_session_ctl/helper.py). */
     static final String CLI_KEY = "";
 
     static final String SOCKET = "android-session-ctl-helper";
     static final String DIR = "/data/local/tmp/android-session-ctl";
-    /** Where plugins' pictures go, under shared storage: temporary files all (android_session_ctl/driver.py). */
+    /** Where pictures and other files go, under shared storage: temporary all (android_session_ctl/driver.py). */
     static final String PICTURES = "Pictures/android-session-ctl";
+    static final String FILES = "Documents/android-session-ctl";
     private static final String STORAGE = "/storage/emulated/0";
     private static final int ROOT_UID = 0;
     private static final int SHELL_UID = 2000;
@@ -524,20 +527,31 @@ public final class Helper {
 
     // ---- temporary files -------------------------------------------------------
 
-    /** Remove what plugins left in shared storage, from the gallery too. Never throws: the helper works without it. */
+    /** Remove what was added to shared storage, from its index too. Never throws: the helper works without it. */
     private static synchronized void removeTemporaryFiles() {
-        File folder = new File(STORAGE, PICTURES);
-        if (!folder.exists()) return;
-        try {
-            // The gallery deletes the files it lists. Its entries would stay for a while if only the files went.
-            java.lang.Process gallery = new ProcessBuilder("content", "delete", "--uri", "content://media/external/file",
-                    "--where", "relative_path LIKE '" + PICTURES + "/%'").inheritIO().start();
-            if (!gallery.waitFor(5, TimeUnit.SECONDS)) gallery.destroyForcibly();
-        } catch (Exception e) {
-            System.err.println("removing pictures from the gallery failed: " + e);
+        List<File> folders = new ArrayList<>();
+        StringBuilder listed = new StringBuilder();
+        for (String path : new String[] {PICTURES, FILES}) {
+            File folder = new File(STORAGE, path);
+            if (!folder.exists()) continue;
+            folders.add(folder);
+            if (listed.length() > 0) listed.append(" OR ");
+            listed.append("relative_path LIKE '").append(path).append("/%'");
         }
-        delete(folder); // what the gallery did not list, and the folders
-        System.out.println((folder.exists() ? "could not remove " : "removed ") + folder);
+        if (folders.isEmpty()) return;
+        try {
+            // The index, which the gallery and file picker read, deletes the files it lists. Its entries would stay for a
+            // while if only the files went. One command for all folders, so that leaving waits for one only.
+            java.lang.Process index = new ProcessBuilder("content", "delete", "--uri", "content://media/external/file",
+                    "--where", listed.toString()).inheritIO().start();
+            if (!index.waitFor(5, TimeUnit.SECONDS)) index.destroyForcibly();
+        } catch (Exception e) {
+            System.err.println("removing temporary files from the index failed: " + e);
+        }
+        for (File folder : folders) {
+            delete(folder); // what the index did not list, and the folders
+            System.out.println((folder.exists() ? "could not remove " : "removed ") + folder);
+        }
     }
 
     private static void delete(File file) {

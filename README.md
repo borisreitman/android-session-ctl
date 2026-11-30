@@ -149,6 +149,7 @@ android-session-ctl screenshot shot.png
 | `launch`, `stop`, `restart <package>` | |
 | `install <apk>` | replaces the app and keeps its data; never uninstalls |
 | `add-picture <file> <subpath> [--ahead s]`, `remove-pictures <subpath>` | [pictures](#pictures) in the phone's gallery |
+| `add-file <file> <subpath>`, `remove-files <subpath>` | [files](#files), such as PDFs, for the phone's file picker |
 | `helper ...` | the [resident helper](#resident-helper) |
 | `help` | all of the above |
 
@@ -203,6 +204,29 @@ with any folders before it. All pictures this tool adds are under that one folde
 
 Plugins have `asc.add_picture(file)` and `asc.remove_pictures()`. Their subpath is always the application id and the
 file's name, such as `com.example.app/photo.png`, and removal is of that application id's folder.
+
+### Files
+
+To test an app that attaches or opens a file, such as a PDF:
+
+```bash
+android-session-ctl add-file report.pdf trip/report.pdf        # {"path": ..., "name": "report-3f9a2c1d.pdf"}
+android-session-ctl remove-files trip/report-3f9a2c1d.pdf      # that file
+android-session-ctl remove-files trip                          # or the folder, with all in it
+```
+
+These work as the [picture commands](#pictures) do, except that:
+
+- **`<subpath>` is where the file goes inside `Documents/android-session-ctl`** in the main user's storage, where the
+  system file picker finds it. A file of any type may be added.
+- **The name gets a random ending,** before the extension, so that no other file on the phone has it and a search for it
+  finds this file alone. Take the name from the answer. Adding the same file again makes another copy.
+- The file is dated by the phone's clock, as it is now, so the picker lists it among the recent ones. There is no
+  `--ahead`: the picker shows a file by its name.
+- The same names are allowed, so give a file with spaces in its name a subpath without them.
+- **They are [temporary](#temporary-files) too,** and neither command needs the phone unlocked.
+
+Plugins have `asc.add_file(file)` and `asc.remove_files()`, for a folder named after the application id.
 
 ## Recording
 
@@ -383,6 +407,7 @@ What `asc` offers:
 | app | `info()`, `launch()`, `stop()`, `restart()` |
 | inside | `log_mark()`, `logs(tags=, grep=, since=, package=, crash=, limit=)`; for debug builds `list_files(dir)`, `prefs(file, keys)`; `camera_open()` |
 | gallery | `add_picture(file, ahead=0)`, `pick_picture(date, timeout=20)`, `remove_pictures()` |
+| files | `add_file(file)`, `pick_file(name, timeout=20)`, `remove_files()` |
 | other | `package`, `yes`, `permission_prompts` |
 
 Durations are in seconds. `screen()`, `info()`, `logs()` and `prefs()` return dictionaries. A target is a string as on
@@ -413,6 +438,26 @@ asc.pick_picture(date)
 - It does not look at the picture itself, as the picker may not allow screen captures. Check what the app received.
 - **The phone needs English and a 12-hour clock.** Tried with the pickers of a Galaxy A13 (Android 13) and S22 (Android
   16).
+
+`add_file` and `remove_files` are likewise the [file commands](#files). `add_file` returns `path` and `name`, the name
+with its random ending.
+
+To have the app take that file, open the system file picker with the app's own button, then call `pick_file`:
+
+```python
+name = asc.add_file(file)["name"]
+asc.click({"id": "attach_button"})  # whatever opens the file picker in this app
+asc.pick_file(name)
+```
+
+- It goes to the picker's **Recent** files, wherever the picker opened, searches for the name, taps the file of exactly
+  that name, and returns when the app is in front again.
+- **Pass the name `add_file` returned.** A name that is not in the app's folder is refused, so another file on the phone
+  is not picked by mistake. If several files shown have the name, or none shows within `timeout` seconds, none is
+  picked. In each case the picker is closed and the call fails.
+- It is made for the system file picker, which Android's `ACTION_OPEN_DOCUMENT` opens, not for another file manager.
+- The app has to accept the file's type, or the picker will not let it be picked.
+- **The phone needs English.** Tried on a Galaxy A13 (Android 13).
 
 `pixels` fails on a screen that does not allow captures, as some system pickers do not. To act on another app's screen,
 name its package in `allow`, as below for a permission prompt.
@@ -462,8 +507,9 @@ android-session-ctl helper upgrade [--force]
 
 ### Temporary files
 
-What plugins put on the phone is temporary, so that its storage does not fill up. **The helper removes the folder
-`Pictures/android-session-ctl` of the main user's storage**, with all the pictures in it, from the gallery too:
+Pictures and files put on the phone by this tool are temporary, so that its storage does not fill up. **The helper
+removes the folders `Pictures/android-session-ctl` and `Documents/android-session-ctl` of the main user's storage**,
+with all that is in them, from the gallery and the file picker too:
 
 | When | |
 |---|---|
@@ -472,11 +518,12 @@ What plugins put on the phone is temporary, so that its storage does not fill up
 
 - A helper that is **killed** removes nothing: by `helper upgrade`, `install` or `start --idle`, because it hung, or by
   a restart of the phone. The next start does it, so files stay only while no helper is started again.
-- **A picture lasts as long as the helper.** One added by a command is gone after the idle limit, or if the helper is
-  replaced while a plugin is still using it.
-- Do not keep anything of your own in that folder.
-- Of the files on the phone, only [pictures](#pictures) added by this tool are covered: `add_picture` is the only way it
-  gives a plugin to put one there. What is written with `adb` by other means stays.
+- **A picture or file lasts as long as the helper.** One added by a command is gone after the idle limit, or if the
+  helper is replaced while a plugin is still using it.
+- Do not keep anything of your own in those folders.
+- Of the files on the phone, only [pictures](#pictures) and [files](#files) added by this tool are covered:
+  `add_picture` and `add_file` are the only ways it gives a plugin to put one there. What is written with `adb` by other
+  means stays, as does a copy an app made of what it was given.
 - Files on this computer are not the helper's to remove: use `tempfile` in a plugin, which cleans up after itself.
 
 ### How it works
@@ -656,6 +703,8 @@ adb shell rm -r /data/local/tmp/android-session-ctl
 sample-app/tools/build.sh           # the sample app
 android-session-ctl install sample-app/app/build/outputs/apk/debug/app-debug.apk
 android-session-ctl --plugin-dir sample-app/automation plugin.sample greet Ada
+android-session-ctl --plugin-dir sample-app/automation plugin.sample attach-file report.pdf
+android-session-ctl --plugin-dir sample-app/automation plugin.sample attach-image photo.png
 sample-app/sample-scripts/demo.sh <nickname>     # film a demo on that phone; erases the sample app's data
 ```
 
@@ -663,5 +712,5 @@ sample-app/sample-scripts/demo.sh <nickname>     # film a demo on that phone; er
 |---|---|
 | `android_session_ctl/` | the command (`cli.py`), device actions (`driver.py`), `adb`, screen parsing, plugins, the helper's client |
 | `helper/Helper.java` | the program on the phone. Raise `VERSION` when you change it |
-| `sample-app/` | a small app, its plugin, and in `sample-scripts/` a script that [records](#recording) a demo of them |
+| `sample-app/` | a small app, which can also attach an image and a file, its plugin, and in `sample-scripts/` a script that [records](#recording) a demo of them |
 | `tests/` | tests with stand-ins for the phone |

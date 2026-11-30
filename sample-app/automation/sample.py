@@ -4,7 +4,11 @@
 
 # Each screen, by elements only it has: one near its top and one near its bottom, so that one still shows if it is
 # scrolled.
-SCREENS = {"home": {"name_input", "settings_button"}, "settings": {"greet_count_text", "erase_button"}}
+SCREENS = {
+    "home": {"name_input", "settings_button"},
+    "settings": {"greet_count_text", "erase_button"},
+    "attachments": {"attach_image_button", "file_text"},
+}
 
 
 class Plugin:
@@ -22,13 +26,15 @@ class Plugin:
             "methods": {
                 "status": "status — installed version, running, current screen.",
                 "screen": "screen — the current screen and what it shows.",
-                "open": "open <home|settings> — go to a screen, starting the app if needed.",
+                "open": "open <home|settings|attachments> — go to a screen, starting the app if needed.",
                 "greet": "greet <name> — fill in the name, press Greet, return the greeting.",
                 "load": "load — press Load items, wait for them, return them.",
                 "state": "state — saved values, read from the app's preferences (debug build).",
                 "restart": "restart — stop the app and start it again.",
                 "logs": "logs [mark] — the app's SAMPLE log lines, optionally since a mark.",
                 "erase": "erase — press Erase data (needs --yes).",
+                "attach-image": "attach-image <picture> — put a picture from this computer on the phone and attach it.",
+                "attach-file": "attach-file <file> — put a file, such as a PDF, on the phone and attach it.",
             },
         }
 
@@ -70,13 +76,15 @@ class Plugin:
         if screen == "settings":
             checkbox = ui.find({"id": "notify_checkbox"})
             return {"screen": screen, "greetings": text("greet_count_text"), "notifications": checkbox.checked if checkbox else None}
+        if screen == "attachments":
+            return {"screen": screen, "image": text("image_text"), "file": text("file_text")}
         return {"screen": screen, "texts": ui.texts()}
 
     # ---- actions -------------------------------------------------------------
 
     def open(self, destination="home"):
-        if destination not in ("home", "settings"):
-            raise ValueError("open takes home or settings")
+        if destination not in SCREENS:
+            raise ValueError(f"open takes {', '.join(SCREENS)}")
         at = self._where()
         if not at:
             self.asc.launch()
@@ -85,10 +93,11 @@ class Plugin:
         if at == destination:
             return {"screen": at}
         self.asc.hide_keyboard()  # else Back would only close it
-        if at == "settings":
+        if at != "home":  # the other screens are reached from home
             self.asc.press("back")
-        else:
-            self.asc.click({"id": "settings_button"})
+            self.asc.wait_for(lambda: self._where() == "home", what="the home screen", timeout=10)
+        if destination != "home":
+            self.asc.click({"id": f"{destination}_button"})
         self.asc.wait_for(lambda: self._where() == destination, what=f"the {destination} screen", timeout=10)
         return {"screen": destination}
 
@@ -118,6 +127,31 @@ class Plugin:
 
     def logs(self, since=None):
         return self.asc.logs(tags=["SAMPLE"], since=since)
+
+    def attach_image(self, path):
+        self.open("attachments")
+        self.asc.remove_pictures()  # so that no earlier one has the same date
+        date = self.asc.add_picture(path, ahead=3600)["date"]
+        self.asc.click({"id": "attach_image_button"})
+        self.asc.pick_picture(date)
+        shown = self.asc.wait_for(
+            lambda: self.asc.ui().find({"id": "image_text"}).text.startswith("Image: ") and self.screen(),
+            what="the attached image",
+            timeout=10,
+        )
+        return {"image": shown["image"]}
+
+    def attach_file(self, path):
+        self.open("attachments")
+        name = self.asc.add_file(path)["name"]
+        self.asc.click({"id": "attach_file_button"})
+        self.asc.pick_file(name)
+        shown = self.asc.wait_for(
+            lambda: self.asc.ui().find({"id": "file_text"}).text.startswith(f"File: {name}, ") and self.screen(),
+            what="the attached file",
+            timeout=10,
+        )
+        return {"file": shown["file"]}
 
     def erase(self):
         self.open("settings")

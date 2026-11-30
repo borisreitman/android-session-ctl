@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="?android:attr/colorBackground"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:id="@+id/screen_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Attachments"
+        android:textSize="24sp" />
+
+    <Button
+        android:id="@+id/attach_image_button"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Attach image" />
+
+    <TextView
+        android:id="@+id/image_text"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="No image" />
+
+    <ImageView
+        android:id="@+id/image_preview"
+        android:layout_width="match_parent"
+        android:layout_height="160dp"
+        android:contentDescription="Attached image" />
+
+    <Button
+        android:id="@+id/attach_file_button"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Attach file" />
+
+    <TextView
+        android:id="@+id/file_text"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="No file" />
+</LinearLayout>

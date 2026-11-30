@@ -65,6 +65,11 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
         put <file>, a picture on this computer, into the phone's gallery, as <subpath> (folders and file name)
         inside Pictures/android-session-ctl, or delete one there, or a folder of them. They are temporary: the helper
         removes them when it starts and when it exits.
+  android-session-ctl add-file <file> <subpath>
+  android-session-ctl remove-files <subpath>
+        the same for any file, such as a PDF: it goes inside Documents/android-session-ctl, where the phone's file
+        picker finds it, and is temporary too. Its name gets a random ending (report-3f9a2c1d.pdf), so that no other
+        file has it; the answer says which, and remove-files takes that name.
   android-session-ctl helper status | install | upgrade [--force] | start [--idle <minutes>] | stop
         a program that stays on the phone and looks at the screen, taps and sets text. Required: run
         `helper install` once for each phone. Commands start it if it is down (it exits after 10 idle
@@ -476,6 +481,14 @@ def _run(argv, journal):
         if len(args) != 1:
             raise CtlError("usage: remove-pictures <subpath>")
         return show(driver().remove_pictures(args[0]))
+    if command == "add-file":
+        if len(args) != 2:
+            raise CtlError("usage: add-file <file> <subpath>")
+        return show(driver().add_file(*args))
+    if command == "remove-files":
+        if len(args) != 1:
+            raise CtlError("usage: remove-files <subpath>")
+        return show(driver().remove_files(args[0]))
     raise CtlError(f"Unknown command: {command} (see: android-session-ctl help)")
 
 

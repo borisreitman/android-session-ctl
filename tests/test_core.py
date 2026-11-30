@@ -17,7 +17,7 @@ from android_session_ctl.asc import AppSession
 from android_session_ctl.cli import main, parse_global, parse_options
 from android_session_ctl.devices import Devices
 from android_session_ctl.driver import (
-    _PICTURES, Driver, check_package, guard_matches, input_text_chunks, key_code, parse_keyboard, parse_prefs,
+    _FILES, _PICTURES, Driver, check_package, guard_matches, input_text_chunks, key_code, parse_keyboard, parse_prefs,
     parse_screencap, picker_label,
 )  # fmt: skip
 from android_session_ctl.fragments import parse_activities, summarize
@@ -621,8 +621,11 @@ class Pictures(unittest.TestCase):
         asc.add_picture(self.picture())
         self.assertEqual(before, [0], "a helper started later would remove the picture")
 
-    def test_the_helper_removes_the_folder_pictures_are_added_to(self):
-        self.assertIn(f'String PICTURES = "{_PICTURES}";', SOURCE.read_text(encoding="utf-8"))
+    def test_the_helper_removes_the_folders_pictures_and_files_are_added_to(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn(f'String PICTURES = "{_PICTURES}";', source)
+        self.assertIn(f'String FILES = "{_FILES}";', source)
+        self.assertIn("new String[] {PICTURES, FILES}", source)
 
     def test_refusals(self):
         asc, device = self.phone()
@@ -663,6 +666,177 @@ class Pictures(unittest.TestCase):
             device.commands[-1],
             f"rm -rf {folder}/one/two/b.png; rmdir {folder}/one/two {folder}/one {folder} 2>/dev/null || true",
         )
+
+
+class Files(unittest.TestCase):
+    FOLDER = "/storage/emulated/0/Documents/android-session-ctl"
+
+    def phone(self, **options):
+        device = GalleryPhone(**options)
+        driver = Driver(device, FakeHelper(device), cache_dir=temp(self, "cache"))
+        return AppSession(driver, "com.example.my_app"), device
+
+    def document(self, name="a.pdf"):
+        file = Path(temp(self, "file")) / name
+        file.write_bytes(b"%PDF")
+        os.utime(file, (5, 5))
+        return file
+
+    def test_a_plugins_file_goes_to_its_apps_folder_dated_now_by_the_phone(self):
+        asc, device = self.phone()
+        file = self.document()
+        path = f"{self.FOLDER}/com.example.my_app/a-0badcafe.pdf"
+        with mock.patch("android_session_ctl.driver.os.urandom", return_value=bytes.fromhex("0badcafe")):
+            self.assertEqual(asc.add_file(file), {"path": path, "name": "a-0badcafe.pdf"})
+        self.assertEqual(device.pushed, [(path, b"%PDF", 1000000)], "recent, so that the picker lists it first")
+        self.assertEqual(int(file.stat().st_mtime), 5, "the caller's file keeps its date")
+        self.assertIn(f"content call --uri content://media --method scan_file --arg {path}", device.commands)
+        query = next(c for c in device.commands if c.startswith("content query"))
+        self.assertIn("content://media/external/file ", query)
+
+    def test_any_path_inside_the_files_folder(self):
+        asc, device = self.phone()
+        added = asc.driver.add_file(self.document("my report.pdf"), "one/b.pdf")
+        self.assertRegex(added["name"], r"^b-[0-9a-f]{8}\.pdf$")
+        self.assertEqual(added["path"], f"{self.FOLDER}/one/{added['name']}")
+        self.assertIn(f"mkdir -p {self.FOLDER}/one", device.commands)
+
+    def test_every_added_file_gets_a_name_of_its_own(self):
+        asc, _ = self.phone()
+        for given, shape in (("a.pdf", r"a-\w{8}\.pdf"), ("a.tar.gz", r"a\.tar-\w{8}\.gz"), ("notes", r"notes-\w{8}")):
+            first, second = (asc.driver.add_file(self.document(), given)["name"] for _ in range(2))
+            self.assertRegex(first, f"^{shape}$")
+            self.assertNotEqual(first, second)
+
+    def test_the_helper_is_there_before_the_file(self):
+        asc, device = self.phone()
+        before = []
+        asc.driver.helper.require = lambda: before.append(len(device.commands) + len(device.pushed))
+        asc.add_file(self.document())
+        self.assertEqual(before, [0], "a helper started later would remove the file")
+
+    def test_refusals(self):
+        asc, device = self.phone()
+        for subpath in ("", "a b.pdf", ".hidden", "../x.pdf", "/x.pdf", "a/"):
+            with self.assertRaisesRegex(CtlError, "Bad file path"):
+                asc.driver.add_file(self.document(), subpath)
+            with self.assertRaisesRegex(CtlError, "Bad file path"):
+                asc.driver.remove_files(subpath)
+        with self.assertRaisesRegex(CtlError, "No such file"):
+            asc.add_file("/nowhere/a.pdf")
+        self.assertEqual(device.commands + device.pushed, [], "nothing reached the phone")
+        asc, _ = self.phone(listed="No result found.")
+        with self.assertRaisesRegex(CtlError, "does not list it"):
+            asc.add_file(self.document())
+
+    def test_removal_is_of_that_path_only(self):
+        asc, device = self.phone()
+        asc.remove_files()
+        deleted, cleared = device.commands
+        app = f"{self.FOLDER}/com.example.my_app"
+        self.assertEqual(shlex.split(deleted)[-1], f"_data='{app}' OR substr(_data,1,{len(app) + 1})='{app}/'")
+        self.assertEqual(cleared, f"rm -rf {app}; rmdir {self.FOLDER} 2>/dev/null || true")
+
+
+class FilePickerPhone:
+    """The app com.example.app has opened the file picker. Searching its recent files shows these names."""
+
+    PICKER = "com.google.android.documentsui"
+
+    def __init__(self, case, names, added=("a.pdf",)):
+        self.driver, self.sent = make_driver(case)
+        self.added = added  # the files in the app's folder
+        self.front = self.PICKER
+        self.searches = []
+
+        def element(number, **attributes):
+            return node(package=self.PICKER, clickable="true", bounds=f"[0,{number}00][100,{number}50]", **attributes)
+
+        def screen(*elements):
+            return f"<hierarchy>{''.join(elements)}</hierarchy>"
+
+        def titled(number, text):
+            return element(number, text=text, **{"resource-id": f"{self.PICKER}:id/title"})
+
+        search = element(2, **{"resource-id": f"{self.PICKER}:id/option_menu_search"})
+        field = {"resource-id": f"{self.PICKER}:id/search_src_text", "class": "android.widget.AutoCompleteTextView"}
+        results = [titled(5 + n, name) for n, name in enumerate(names)]
+        # Each tap leads to the next screen; typing the name leads to the results.
+        self.screens = [
+            screen(element(0, **{"content-desc": "Show roots"})),
+            screen(titled(1, "Recent")),
+            screen(search),
+            screen(element(3, focused="true", **field)),
+        ]
+        self.results = screen(element(3, focused="true", text="a.pdf", **field), *results)
+        self.driver.device.xml = self.screens.pop(0)
+        self.driver.device.shell = self.shell
+        self.driver.helper.tap = self.tap
+        self.driver.helper.set_text = self.set_text
+
+    def shell(self, command, **options):
+        if "mCurrentFocus" in command:
+            return f"  mCurrentFocus=Window{{1a u0 {self.front}/.Main}}"
+        if command.startswith("[ -f "):
+            folder = "/storage/emulated/0/Documents/android-session-ctl/com.example.app"
+            return "yes\n" if command.split()[2] in [f"{folder}/{name}" for name in self.added] else ""
+        if command.startswith("input "):
+            self.sent.append(command)
+        return ""
+
+    def tap(self, dump, point):
+        self.sent.append(f"tap {point[1] // 100}")
+        if point[1] >= 500:
+            self.front = "com.example.app"
+        elif self.screens:
+            self.driver.device.xml = self.screens.pop(0)
+        return True
+
+    def set_text(self, request):
+        self.searches.append(request["text"])
+        self.driver.device.xml = self.results
+        return {"ok": True}
+
+
+class PickingFiles(unittest.TestCase):
+    def test_the_file_is_searched_for_among_the_recent_ones_and_tapped(self):
+        phone = FilePickerPhone(self, ["a.pdf.txt", "a.pdf"])
+        asc = AppSession(phone.driver, "com.example.app")
+        picked = "/storage/emulated/0/Documents/android-session-ctl/com.example.app/a.pdf"
+        self.assertEqual(asc.pick_file("a.pdf"), {"picked": picked})
+        self.assertEqual(phone.searches, ["a.pdf"])
+        # Show roots, Recent, Search, the field, then the file of exactly that name.
+        self.assertEqual(phone.sent, ["tap 0", "tap 1", "tap 2", "tap 3", "tap 6"])
+
+    def test_nothing_is_picked_unless_exactly_one_file_has_the_name(self):
+        for names, error in ((["a.pdf", "a.pdf"], "Several files"), (["b.pdf"], "Timed out")):
+            phone = FilePickerPhone(self, names)
+            with mock.patch("android_session_ctl.driver.time.sleep"):
+                with self.assertRaisesRegex(CtlError, error):
+                    AppSession(phone.driver, "com.example.app").pick_file("a.pdf", timeout=0.1)
+            self.assertEqual(phone.sent[4:], ["input keyevent KEYCODE_BACK"] * 4, "backed out of the picker")
+
+    def test_a_name_that_is_not_in_the_apps_folder_is_not_searched_for(self):
+        phone = FilePickerPhone(self, ["a.pdf"], added=())  # elsewhere on the phone only
+        with mock.patch("android_session_ctl.driver.time.sleep"):
+            with self.assertRaisesRegex(CtlError, "No file .*/com.example.app/a.pdf"):
+                AppSession(phone.driver, "com.example.app").pick_file("a.pdf")
+        self.assertEqual((phone.searches, set(phone.sent)), ([], {"input keyevent KEYCODE_BACK"}))
+
+    def test_backing_out_stops_once_the_picker_is_gone(self):
+        phone = FilePickerPhone(self, [])
+        plain = phone.shell
+
+        def shell(command, **options):
+            if command == "input keyevent KEYCODE_BACK":
+                phone.front = "com.example.app"
+            return plain(command, **options)
+
+        phone.driver.device.shell = shell
+        with mock.patch("android_session_ctl.driver.time.sleep"):
+            with self.assertRaisesRegex(CtlError, "Timed out"):
+                AppSession(phone.driver, "com.example.app").pick_file("a.pdf", timeout=0.1)
+        self.assertEqual(phone.sent[4:], ["input keyevent KEYCODE_BACK"], "no Back reaches the app")
 
 
 class PickerPhone:
@@ -951,6 +1125,26 @@ class CommandLine(unittest.TestCase):
             self.assertEqual((code, json.loads(output)), (0, {"path": "/p/x.png", "date": "2026-11-29T19:25:44"}))
             add.assert_called_once_with("x.png", "a/b.png", ahead=60)
             self.assertEqual(self.command("remove-pictures", "a.b")[0], 0)
+            remove.assert_called_once_with("a.b")
+
+    def test_file_commands_say_how_they_are_used(self):
+        for args in (["add-file"], ["add-file", "a.pdf"], ["add-file", "a.pdf", "x.pdf", "y.pdf"]):
+            self.assertIn("usage: add-file", json.loads(self.command(*args)[1])["error"])
+        for args in (["remove-files"], ["remove-files", "a.b", "c.d"]):
+            self.assertIn("usage: remove-files", json.loads(self.command(*args)[1])["error"])
+
+    def test_file_commands_reach_the_driver(self):
+        with (
+            mock.patch("android_session_ctl.cli.connect"),
+            mock.patch("android_session_ctl.cli.Devices"),
+            mock.patch("android_session_ctl.cli.Helper"),
+            mock.patch("android_session_ctl.cli.Journal.watch"),
+            mock.patch.object(Driver, "add_file", return_value={"path": "/p/x.pdf", "name": "x.pdf"}) as add,
+            mock.patch.object(Driver, "remove_files", return_value={"removed": "/p"}) as remove,
+        ):
+            self.assertEqual(self.command("add-file", "x.pdf", "a/b.pdf")[0], 0)
+            add.assert_called_once_with("x.pdf", "a/b.pdf")
+            self.assertEqual(self.command("remove-files", "a.b")[0], 0)
             remove.assert_called_once_with("a.b")
 
     def test_the_sample_plugin_gives_help_without_a_phone(self):

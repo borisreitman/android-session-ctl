@@ -1,6 +1,7 @@
 package com.example.sessionctl
 
 import android.os.Bundle
+import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.commit
 
@@ -13,9 +14,13 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    fun openSettings() {
+    fun openSettings() = open(SettingsFragment())
+
+    fun openAttachments() = open(AttachmentsFragment())
+
+    private fun open(screen: Fragment) {
         supportFragmentManager.commit {
-            replace(R.id.container, SettingsFragment())
+            replace(R.id.container, screen)
             addToBackStack(null)
         }
     }

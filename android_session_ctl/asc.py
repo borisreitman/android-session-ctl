@@ -1,7 +1,7 @@
 """The `asc` object every plugin gets: the driver, bound to the plugin's app.
 
-Actions (click, type, press, scroll, hide_keyboard) are refused when another app is on screen. `pick_picture` is made
-for the system photo picker, and acts there.
+Actions (click, type, press, scroll, hide_keyboard) are refused when another app is on screen. `pick_picture` and
+`pick_file` are made for the system's photo and file pickers, and act there.
 To act on a system prompt, say so in that one call:
 
     asc.click({"id": "permission_allow_foreground_only_button"}, allow=asc.permission_prompts)
@@ -103,6 +103,17 @@ class AppSession:
     def pick_picture(self, date, timeout=20):
         """Pick the picture of this date in the system photo picker, which the app has just opened."""
         return self.driver.pick_picture(date, self.package, timeout)
+
+    # the phone's files: likewise, only a folder named after this app
+    def add_file(self, file):
+        return self.driver.add_file(file, f"{self.package}/{Path(file).name}")
+
+    def remove_files(self):
+        return self.driver.remove_files(self.package)
+
+    def pick_file(self, name, timeout=20):
+        """Pick the file of this name, as `add_file` returned it, in the system file picker the app has just opened."""
+        return self.driver.pick_file(f"{self.package}/{name}", self.package, timeout)
 
     # its insides (private files need a debuggable build)
     def log_mark(self):

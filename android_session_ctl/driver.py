@@ -14,7 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .adb import CtlError, quote, write_private
 from .fragments import dump_failure, parse_activities, summarize
@@ -22,10 +22,11 @@ from .ui import Snapshot, describe_element, is_element, parse_target, ref_of, sh
 
 _PACKAGE_RE = re.compile(r"[A-Za-z]\w*(\.[A-Za-z]\w*)+", re.A)
 _NAME_RE = re.compile(r"[\w.-]+", re.A)
-# Every gallery picture this tool adds goes under this folder of the main user's storage. They are temporary: the
-# resident helper removes the folder when it starts and when it exits (PICTURES in helper/Helper.java).
+# Every picture and file this tool adds goes under one of these folders of the main user's storage. They are temporary:
+# the resident helper removes the folders when it starts and when it exits (PICTURES and FILES in helper/Helper.java).
 _STORAGE = "/storage/emulated/0/"
 _PICTURES = "Pictures/android-session-ctl"
+_FILES = "Documents/android-session-ctl"
 
 
 class Locked(CtlError):
@@ -79,6 +80,10 @@ PHOTO_PICKERS = (
 )
 
 
+# The system file picker.
+FILE_PICKERS = ("com.google.android.documentsui", "com.android.documentsui")
+
+
 def picker_label(date):
     """What the photo picker calls a picture of this date, on a phone set to English and a 12-hour clock."""
     return f"Photo taken on {date:%b} {date.day}, {date.year} {date.hour % 12 or 12}:{date:%M %p}"
@@ -86,14 +91,23 @@ def picker_label(date):
 
 def picture_path(subpath):
     """Where a picture, or a folder of them, is on the phone, given its path inside the pictures folder."""
+    return _temporary_path(_PICTURES, "picture", subpath)
+
+
+def file_path(subpath):
+    """Where a file, or a folder of them, is on the phone, given its path inside the files folder."""
+    return _temporary_path(_FILES, "file", subpath)
+
+
+def _temporary_path(folder, kind, subpath):
     names = str(subpath).split("/")
     # No name starts with a dot, so none is "..": the path stays inside the folder.
     if not all(_NAME_RE.fullmatch(name) and not name.startswith(".") for name in names):
         raise CtlError(
-            f"Bad picture path: {subpath or '(none)'} (names of letters, digits, '.', '_' and '-', separated by '/', "
+            f"Bad {kind} path: {subpath or '(none)'} (names of letters, digits, '.', '_' and '-', separated by '/', "
             "none starting with '.')"
         )
-    return f"{_STORAGE}{_PICTURES}/{'/'.join(names)}"
+    return f"{_STORAGE}{folder}/{'/'.join(names)}"
 
 
 def parse_prefs(output):
@@ -744,7 +758,7 @@ class Driver:
             raise CtlError(f"install failed: {out.strip()}")
         return {"installed": apk}
 
-    # ---- pictures ------------------------------------------------------------
+    # ---- pictures and files --------------------------------------------------
 
     def add_picture(self, file, subpath, ahead=0):
         """Copy `file`, a picture on this computer, into the phone's gallery, as `subpath` (folders and file name) inside
@@ -753,39 +767,60 @@ class Driver:
         date, as camera photos do, is shown with that one.) It is temporary: the resident helper removes it when it next
         starts or exits."""
         path = picture_path(subpath)
+        self._add_media(file, path, ahead, "images/media", "the gallery does not list it as a picture")
+        shown = self.shell(f"date -r {path} +%Y-%m-%dT%H:%M:%S").strip()
+        return {"path": path, "date": datetime.fromisoformat(shown)}
+
+    def add_file(self, file, subpath):
+        """Copy `file`, any file on this computer, such as a PDF, to the phone, as `subpath` (folders and file name) inside
+        the files folder, where the system file picker finds it. The name gets a random ending, `report-3f9a2c1d.pdf` for
+        `report.pdf`, so that no other file on the phone has it. It is dated now, by the phone's clock. Returns its `path`
+        on the phone and its `name`. It is temporary: the resident helper removes it when it next starts or exits."""
+        folder, _, name = file_path(subpath).rpartition("/")
+        given = PurePosixPath(name)
+        name = f"{given.stem}-{os.urandom(4).hex()}{given.suffix}"
+        path = f"{folder}/{name}"
+        self._add_media(file, path, 0, "file", "the phone's index of files does not list it")
+        return {"path": path, "name": name}
+
+    def _add_media(self, file, path, ahead, collection, unlisted):
         source = Path(file)
         if not source.is_file():
             raise CtlError(f"No such file: {file}")
-        self.helper.require()  # first, as a helper that starts removes the pictures it finds
+        self.helper.require()  # first, as a helper that starts removes what it finds
         if self.shell(f"[ -d {path} ] && echo yes || true").strip():  # `push` would put the file inside it
-            raise CtlError(f"{path} is a folder; end the picture path with a file name")
+            raise CtlError(f"{path} is a folder; end the path with a file name")
         self.shell(f"mkdir -p {path.rpartition('/')[0]}")
         date = int(self.shell("date +%s")) + int(ahead)
         with tempfile.TemporaryDirectory() as directory:
-            copy = shutil.copyfile(source, Path(directory) / "picture")  # the caller's file keeps its date
+            copy = shutil.copyfile(source, Path(directory) / "copy")  # the caller's file keeps its date
             os.utime(copy, (date, date))
             self.device.adb(["push", str(copy), path], timeout=300)  # keeps the date
         # Until it is scanned, a pushed file stays "pending", which hides it from other apps.
         self.shell(f"content call --uri content://media --method scan_file --arg {path}")
         listed = self.shell(
-            "content query --uri content://media/external/images/media --projection is_pending --where "
+            f"content query --uri content://media/external/{collection} --projection is_pending --where "
             + quote(f"_data='{path}'")
         )
         if "is_pending=0" not in listed:
-            raise CtlError(f"Copied to {path}, but the gallery does not list it as a picture")
-        shown = self.shell(f"date -r {path} +%Y-%m-%dT%H:%M:%S").strip()
-        return {"path": path, "date": datetime.fromisoformat(shown)}
+            raise CtlError(f"Copied to {path}, but {unlisted}")
 
     def remove_pictures(self, subpath):
         """Delete a picture `add_picture` added, or a folder of them, from the gallery and the phone."""
-        path = picture_path(subpath)
+        return self._remove_media(picture_path(subpath), subpath)
+
+    def remove_files(self, subpath):
+        """Delete a file `add_file` added, or a folder of them, from the phone."""
+        return self._remove_media(file_path(subpath), subpath)
+
+    def _remove_media(self, path, subpath):
         inside = f"{path}/"
         # By comparing text, not by a pattern, in which "_" would match other names too.
         self.shell(
             "content delete --uri content://media/external/file --where "
             + quote(f"_data='{path}' OR substr(_data,1,{len(inside)})='{inside}'")
         )
-        # What the gallery did not list, then the folders above that this leaves empty, up to the pictures folder.
+        # What the index did not list, then the folders above that this leaves empty, up to the tool's own folder.
         above = [path.rsplit("/", n)[0] for n in range(1, str(subpath).count("/") + 2)]
         self.shell(f"rm -rf {path}; rmdir {' '.join(above)} 2>/dev/null || true")
         return {"removed": path}
@@ -796,39 +831,90 @@ class Driver:
         picker may not allow a screen capture. So give it a date no other picture has: if several have it, or none within
         `timeout` seconds, nothing is picked and the picker is closed."""
         label = picker_label(date)
-        only = [package, *PHOTO_PICKERS]
+
+        def labelled(element):
+            # Some Android versions put a narrow space before AM and PM.
+            return " ".join(element.desc.split()) == label
+
+        # Some pickers return at once; others select the picture and wait for their button.
+        self._pick(
+            PHOTO_PICKERS, "photo picker", package, labelled, timeout,
+            missing=f"{label!r} in the photo picker",
+            several=f"Several pictures are labelled {label!r}",
+            buttons=("Done", "Add", "Add (1)"),
+        )  # fmt: skip
+        return {"picked": label}
+
+    def pick_file(self, subpath, package, timeout=20):
+        """In the system file picker, which `package` has just opened, pick the file `add_file` added, now at `subpath`
+        inside the files folder, and wait until the app is in front again. Its name is searched for among the recent files,
+        wherever the picker opened. If it is not in the files folder, if several files shown have the name, or none within
+        `timeout` seconds, nothing is picked and the picker is closed. The phone needs English."""
+        path = file_path(subpath)
+        name = path.rpartition("/")[2]
+
+        def search(only):
+            # The search covers the whole phone, so only a name that is in the files folder is searched for.
+            if not self.shell(f"[ -f {path} ] && echo yes || true").strip():
+                raise CtlError(f"No file {path} on the phone; pick the name `add_file` returned")
+
+            def press(target):
+                self.wait_for(lambda: self.ui().find(target), timeout=timeout, what=f"{show_target(target)} in the file picker")
+                self.click(target, only=only)
+
+            press({"text": "Show roots"})
+            press({"id": "title", "text": "Recent"})
+            press({"id": "option_menu_search"})
+            field = {"id": "search_src_text"}
+            self.wait_for(lambda: self.ui().find(field), timeout=timeout, what="the file picker's search field")
+            self.type(field, name, only=only)
+
+        self._pick(
+            FILE_PICKERS, "file picker", package, lambda e: e.id == "title" and e.text == name, timeout,
+            missing=f"a file named {name!r} in the file picker",
+            several=f"Several files are named {name!r}",
+            prepare=search,
+            backs=4,  # to close the keyboard, the search, then the picker
+        )  # fmt: skip
+        return {"picked": path}
+
+    def _pick(self, pickers, picker, package, wanted, timeout, missing, several, prepare=None, buttons=(), backs=1):
+        """Tap the one element `wanted` in a system picker, and wait for `package` to be in front again."""
+        only = [package, *pickers]
 
         def in_picker():
-            return self.focus()["package"] in PHOTO_PICKERS
+            return self.focus()["package"] in pickers
 
-        def labelled():
-            elements = self.ui().elements
-            # Some Android versions put a narrow space before AM and PM.
-            return [e for e in elements if e.package in PHOTO_PICKERS and " ".join(e.desc.split()) == label]
+        def found():
+            return [e for e in self.ui().elements if e.package in pickers and wanted(e)]
 
-        self.wait_for(in_picker, timeout=15, what="the photo picker")
+        self.wait_for(in_picker, timeout=15, what=f"the {picker}")
         try:
-            found = self.wait_for(labelled, timeout=timeout, interval=1, what=f"{label!r} in the photo picker")
-            if len(found) > 1:
-                raise CtlError(f"Several pictures are labelled {label!r}, so none was picked")
-            self.click(found[0], only=only)
+            if prepare:
+                prepare(only)
+            hits = self.wait_for(found, timeout=timeout, interval=1, what=missing)
+            if len(hits) > 1:
+                raise CtlError(f"{several}, so none was picked")
+            self.click(hits[0], only=only)
         except Exception:
-            if in_picker():
+            for n in range(backs):
+                if n:
+                    time.sleep(1)
+                if not in_picker():
+                    break
                 self.press("back", only=only)
             raise
 
-        # Some pickers return at once; others select the picture and wait for their button.
         def returned():
             if self.focus()["package"] == package:
                 return True
-            if in_picker():
+            if buttons and in_picker():
                 ui = self.ui()
-                button = next((b for b in (ui.find({"text": t}) for t in ("Done", "Add", "Add (1)")) if b), None)
+                button = next((b for b in (ui.find({"text": t}) for t in buttons) if b), None)
                 if button:
                     self.click(button, only=only)
 
-        self.wait_for(returned, timeout=15, interval=1, what=f"the photo picker to return to {package}")
-        return {"picked": label}
+        self.wait_for(returned, timeout=15, interval=1, what=f"the {picker} to return to {package}")
 
     # Private files of a debuggable app.
     def list_files(self, package, directory="."):

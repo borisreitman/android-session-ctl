@@ -50,5 +50,9 @@ class HomeFragment : Fragment(R.layout.fragment_home) {
         view.findViewById<Button>(R.id.settings_button).setOnClickListener {
             (requireActivity() as MainActivity).openSettings()
         }
+
+        view.findViewById<Button>(R.id.attachments_button).setOnClickListener {
+            (requireActivity() as MainActivity).openAttachments()
+        }
     }
 }
