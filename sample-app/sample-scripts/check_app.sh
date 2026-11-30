@@ -5,11 +5,16 @@
 set -euo pipefail
 [[ $# == 1 && -n $1 ]] || { echo "usage: ${0##*/} <device nickname>" >&2; exit 2; }
 DEVICE=$1
-source "$(dirname "$0")/common.sh"
+cd "$(dirname "$0")"
+ctl() {
+    printf '\n$ %s\n' "$*" >&2
+    android-session-ctl -d "$DEVICE" --plugin-dir ../automation "$@" && sleep "${PAUSE:-0.8}"
+}
+APP=com.example.sessionctl
 
-run status
-run helper status
-run app $APP
-run restart $APP
-run wait --fragment HomeFragment --timeout 10
-run screen $APP
+ctl status
+ctl helper status
+ctl app $APP
+ctl restart $APP
+ctl wait --fragment HomeFragment --timeout 10
+ctl screen $APP

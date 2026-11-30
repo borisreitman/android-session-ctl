@@ -288,15 +288,13 @@ cd sample-app/sample-scripts
 ./restart_app.sh s22 && ./open_settings.sh s22 && ./check_guards.sh s22
 ```
 
-`common.sh` holds what they share.
-
-- It needs `bash`, and a registered, unlocked phone with the resident helper and the sample app on it.
+- It needs `bash`, `android-session-ctl` on your `PATH` ([Setup](#setup)), and a registered, unlocked phone with the
+  resident helper and the sample app on it.
 - **It erases the sample app's saved data.**
 - The video and its history go to the output folder, `~/Movies/android-session-ctl` unless given, and two screenshots to
   `demo-screenshots` inside it.
 - It restarts the app while recording, so **the phone's home screen is in the video** for a moment, with whatever is on
   it.
-- `ASC` names another `android-session-ctl` to run; the default is the one in the repository's `.venv`.
 
 ## Plugins
 

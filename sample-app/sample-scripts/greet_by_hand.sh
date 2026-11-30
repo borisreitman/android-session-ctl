@@ -5,22 +5,26 @@
 set -euo pipefail
 [[ $# == 1 && -n $1 ]] || { echo "usage: ${0##*/} <device nickname>" >&2; exit 2; }
 DEVICE=$1
-source "$(dirname "$0")/common.sh"
-ref_of() { awk -v id="$1" '$2 == id { print $1; exit }' <<<"$LAST"; }
+cd "$(dirname "$0")"
+ctl() {
+    printf '\n$ %s\n' "$*" >&2
+    android-session-ctl -d "$DEVICE" --plugin-dir ../automation "$@" && sleep "${PAUSE:-0.8}"
+}
 
-run wait --fragment HomeFragment --timeout 10
-run snapshot --text
-GREET=$(ref_of greet_button)
-run find greet_button
-run type name_input "Ada"
-run click "$GREET"
-run wait --text "Hello, Ada" --timeout 10
-run type name_input " Lovelace" --append
-run click greet_button
-run type name_input "Zoë 👋"
-run click Greet
-run text
-run type name_input "Grace"
-run type --focused " Hopper" --submit
-run click greet_button
-run hide-keyboard
+ctl wait --fragment HomeFragment --timeout 10
+SNAPSHOT=$(ctl snapshot --text) || { echo "$SNAPSHOT"; exit 1; }
+echo "$SNAPSHOT"
+GREET=$(awk '$2 == "greet_button" { print $1; exit }' <<<"$SNAPSHOT")
+ctl find greet_button
+ctl type name_input "Ada"
+ctl click "$GREET"
+ctl wait --text "Hello, Ada" --timeout 10
+ctl type name_input " Lovelace" --append
+ctl click greet_button
+ctl type name_input "Zoë 👋"
+ctl click Greet
+ctl text
+ctl type name_input "Grace"
+ctl type --focused " Hopper" --submit
+ctl click greet_button
+ctl hide-keyboard

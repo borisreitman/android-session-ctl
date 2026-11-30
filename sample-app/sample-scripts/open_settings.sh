@@ -6,16 +6,26 @@
 set -euo pipefail
 [[ $# == 1 && -n $1 ]] || { echo "usage: ${0##*/} <device nickname>" >&2; exit 2; }
 DEVICE=$1
-source "$(dirname "$0")/common.sh"
+cd "$(dirname "$0")"
+ctl() {
+    printf '\n$ %s\n' "$*" >&2
+    android-session-ctl -d "$DEVICE" --plugin-dir ../automation "$@" && sleep "${PAUSE:-0.8}"
+}
+# A step that is meant to be refused or to time out.
+refused() {
+    if ctl "$@"; then echo "UNEXPECTED SUCCESS: $*"; exit 1; fi
+    sleep "${PAUSE:-1}"
+}
 
-run wait --fragment HomeFragment --timeout 10
-run find settings_button
-FOUND=$(python3 -c 'import json,sys; e=json.load(sys.stdin)[0]; print(e["ref"], *e["center"])' <<<"$LAST")
+ctl wait --fragment HomeFragment --timeout 10
+MATCHES=$(ctl find settings_button) || { echo "$MATCHES"; exit 1; }
+echo "$MATCHES"
+FOUND=$(python3 -c 'import json,sys; e=json.load(sys.stdin)[0]; print(e["ref"], *e["center"])' <<<"$MATCHES")
 read -r REF X Y <<<"$FOUND"
-run tap "$X" "$Y"
-run wait --fragment SettingsFragment --timeout 10
+ctl tap "$X" "$Y"
+ctl wait --fragment SettingsFragment --timeout 10
 refused click "$REF"
-run text
-run click notify_checkbox
-run type pin_input "1234"
-run hide-keyboard
+ctl text
+ctl click notify_checkbox
+ctl type pin_input "1234"
+ctl hide-keyboard
