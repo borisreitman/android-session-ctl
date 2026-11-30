@@ -46,6 +46,7 @@ PORTS = 20  # how many ports that cannot be had are passed over, in finding a ne
 PROCESS = "asc_helper"
 IDLE_MINUTES = 10
 SIGN_OF_LIFE = 3  # seconds between those of a command run during a recording
+LEAVE_CHECKS = 50  # how often, 0.2 s apart, `stop` looks whether the helper has left, before ending it
 INSTALL = "Run `android-session-ctl helper install`."
 
 # set-text answers meaning "not this way", with nothing changed on the phone
@@ -652,7 +653,8 @@ class Helper:
                     self.request(self.link, {"op": "stop"}, 3)
                 except Exception:
                     pass  # it is ended below
-                for _ in range(15):
+                # Time to remove temporary files before it leaves.
+                for _ in range(LEAVE_CHECKS):
                     if not self.pid():
                         break
                     time.sleep(0.2)

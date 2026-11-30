@@ -7,8 +7,8 @@ plugin offers "greet Ada" or "open settings".
 - **Nothing is added to the tested app.**
 - **No server on the computer.** Each command is one process. Plugins are Python files and run on the computer.
 - **JSON output.** Errors are `{"error": ...}` with a non-zero exit status.
-- **A [resident helper](#resident-helper)** on the phone looks at the screen, taps and sets text. The tool does not work
-  without it.
+- **A [resident helper](#resident-helper)** on the phone looks at the screen, taps and sets text, and removes
+  [temporary files](#temporary-files). The tool does not work without it.
 
 ## License
 
@@ -148,6 +148,7 @@ android-session-ctl screenshot shot.png
 | `app <package>` | installed version, debuggable, process id |
 | `launch`, `stop`, `restart <package>` | |
 | `install <apk>` | replaces the app and keeps its data; never uninstalls |
+| `add-picture <file> <subpath> [--ahead s]`, `remove-pictures <subpath>` | [pictures](#pictures) in the phone's gallery |
 | `helper ...` | the [resident helper](#resident-helper) |
 | `help` | all of the above |
 
@@ -173,6 +174,35 @@ the phone is locked or its screen is off, also part way through a `wait`. `statu
 and `wait --fragment` keeps trying until it times out, then says why. For an app that is not in front, `screen <package>`
 lists no fragments and gives the reason in `dumpFailed`. A tap that a guard limits to a fragment is refused if the
 fragments cannot be read.
+
+### Pictures
+
+To test an app that takes a picture from the gallery:
+
+```bash
+android-session-ctl add-picture photo.png trip/beach.png       # {"path": ..., "date": ...}
+android-session-ctl remove-pictures trip/beach.png             # that picture
+android-session-ctl remove-pictures trip                       # or the folder, with all in it
+```
+
+As with `cp`, the source comes first: `<file>` is the picture on this computer.
+**`<subpath>` is where it goes inside `Pictures/android-session-ctl`** in the main user's storage: a file name,
+with any folders before it. All pictures this tool adds are under that one folder.
+
+- `add-picture` copies one picture file from this computer there, replacing one of the same path, and has the gallery
+  list it. The file on this computer may have any name.
+- Each name in the subpath may hold letters, digits, `.`, `_` and `-`, and not start with a `.`, so a path cannot lead
+  out of the folder. It ends with the file name, such as `beach.png`.
+- The picture is dated by the phone's clock, `--ahead` seconds later, and `date` is that, in the phone's time zone. A
+  picture that records its own date, as camera photos do, is shown with that one.
+- `remove-pictures` deletes that picture or folder, and then any folder this leaves empty. Nothing outside
+  `Pictures/android-session-ctl` is touched.
+- **The pictures are [temporary](#temporary-files).** The helper removes them when it starts and when it exits, after 10
+  idle minutes for example.
+- Neither command needs the phone unlocked.
+
+Plugins have `asc.add_picture(file)` and `asc.remove_pictures()`. Their subpath is always the application id and the
+file's name, such as `com.example.app/photo.png`, and removal is of that application id's folder.
 
 ## Recording
 
@@ -347,11 +377,12 @@ What `asc` offers:
 
 | | |
 |---|---|
-| look | `screen()` (fragments, quick), `ui()` (elements: `find`, `matches`, `has`, `one`, `texts`, `contains_text`), `screenshot(path)` |
+| look | `screen()` (fragments, quick), `ui()` (elements: `find`, `matches`, `has`, `one`, `texts`, `contains_text`), `screenshot(path)`, `pixels()` (`width`, `height`, `rgb(x, y)`) |
 | act | `click(target)`, `type(target, text, append=, submit=)`, `press(key, ...)`, `scroll(direction, target=)`, `hide_keyboard()` |
 | wait | `wait_for(fn, timeout=, interval=, what=)`, `wait(text=, id=, fragment=, activity=, gone=, timeout=)`, `wait_for_element(target, timeout=)`, `sleep(seconds)` |
 | app | `info()`, `launch()`, `stop()`, `restart()` |
 | inside | `log_mark()`, `logs(tags=, grep=, since=, package=, crash=, limit=)`; for debug builds `list_files(dir)`, `prefs(file, keys)`; `camera_open()` |
+| gallery | `add_picture(file, ahead=0)`, `pick_picture(date, timeout=20)`, `remove_pictures()` |
 | other | `package`, `yes`, `permission_prompts` |
 
 Durations are in seconds. `screen()`, `info()`, `logs()` and `prefs()` return dictionaries. A target is a string as on
@@ -362,6 +393,29 @@ A plugin acts only on its own app. To answer a system permission prompt, say so 
 ```python
 asc.click({"id": "permission_allow_button"}, allow=asc.permission_prompts)
 ```
+
+`add_picture` and `remove_pictures` are the [picture commands](#pictures), in the folder named after the plugin's
+application id. `add_picture` keeps the file's name, and returns `path` and `date`, a `datetime`.
+
+To have the app take that picture, open the system photo picker with the app's own button, then call `pick_picture`:
+
+```python
+date = asc.add_picture(file, ahead=3600)["date"]
+asc.click({"id": "gallery_button"})  # whatever opens the picker in this app
+asc.pick_picture(date)
+```
+
+- It taps the picture the picker labels with that date, `Photo taken on Nov 29, 2026 7:25 PM`, presses **Done** or
+  **Add** where the picker waits for it, and returns when the app is in front again.
+- **Give the picture a date no other has,** as `ahead` does: no photo taken on the phone is dated in the future, and the
+  picker lists the newest first. If two pictures have the label, or none shows within `timeout` seconds, none is picked,
+  the picker is closed and the call fails.
+- It does not look at the picture itself, as the picker may not allow screen captures. Check what the app received.
+- **The phone needs English and a 12-hour clock.** Tried with the pickers of a Galaxy A13 (Android 13) and S22 (Android
+  16).
+
+`pixels` fails on a screen that does not allow captures, as some system pickers do not. To act on another app's screen,
+name its package in `allow`, as below for a permission prompt.
 
 `prefs` takes the names of the keys to read and filters on the phone, so other values, which may be private keys, never
 leave it.
@@ -406,6 +460,25 @@ android-session-ctl helper start [--idle <minutes>] [--port <number>]
 android-session-ctl helper upgrade [--force]
 ```
 
+### Temporary files
+
+What plugins put on the phone is temporary, so that its storage does not fill up. **The helper removes the folder
+`Pictures/android-session-ctl` of the main user's storage**, with all the pictures in it, from the gallery too:
+
+| When | |
+|---|---|
+| It starts | what an earlier helper left, for example because it was killed or the phone restarted. Done before it answers its first command |
+| It exits [by itself or on request](#when-it-exits) | idle, or `helper stop` |
+
+- A helper that is **killed** removes nothing: by `helper upgrade`, `install` or `start --idle`, because it hung, or by
+  a restart of the phone. The next start does it, so files stay only while no helper is started again.
+- **A picture lasts as long as the helper.** One added by a command is gone after the idle limit, or if the helper is
+  replaced while a plugin is still using it.
+- Do not keep anything of your own in that folder.
+- Of the files on the phone, only [pictures](#pictures) added by this tool are covered: `add_picture` is the only way it
+  gives a plugin to put one there. What is written with `adb` by other means stays.
+- Files on this computer are not the helper's to remove: use `tempfile` in a plugin, which cleans up after itself.
+
 ### How it works
 
 The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
@@ -426,7 +499,7 @@ The helper is one Java file, [`helper/Helper.java`](helper/Helper.java).
 | `changed` | waits for a UI event after a given one, for at most 30 s |
 | `tap` | taps a point, if what is under it is the same as in the dump named |
 | `set-text` | sets the text of the focused field, if it is the one named and is editable |
-| `stop` | exits |
+| `stop` | removes the temporary files, and exits |
 
 It also stops a [recording](#recording) when no request has come for the recording's idle timeout. While a command runs
 during a recording, it sends a `ping` every 3 s. A helper that is stopped or killed cannot do this; the recording then
@@ -485,7 +558,7 @@ The phone's side has no port. On every phone the helper listens on a local socke
 | When | What happens |
 |---|---|
 | **Idle** for 10 minutes | it disconnects from UI Automation and exits. `helper start --idle <minutes>` sets another limit, remembered for that phone. It stays while a [recording](#recording) is being made |
-| `helper stop` | it is asked to exit, and killed if it is still there about 3 s later. Commands fail until `helper start` |
+| `helper stop` | it is asked to exit, and killed if it is still there about 10 s later. Commands fail until `helper start` |
 | `helper upgrade`, `install`, `start --idle` | any running helper is killed, and a new one started |
 | It does not start, or hangs | the command kills it |
 | It does not answer a request, or cannot read the screen | it is killed. A request that is safe to repeat is first tried on a new one; otherwise the command fails |
@@ -493,7 +566,8 @@ The phone's side has no port. On every phone the helper listens on a local socke
 
 - **Idle** means that no authenticated request is being handled, and none has been for the whole limit. Screen changes
   and refused connections do not count. The limit is checked every 5 s, or more often if it is shorter.
-- When it exits by itself or on request, a disconnect that hangs does not keep it: the process is killed after 2 s.
+- When it exits by itself or on request, it first removes the [temporary files](#temporary-files). Then a disconnect
+  that hangs does not keep it: the process is killed after 2 s.
 - It exits at once, with the reason in `helper.log`, if it cannot start: for example when its socket name is taken, as
   by a helper already running, or when it cannot connect to UI Automation.
 
@@ -504,7 +578,8 @@ without suspending accessibility services such as TalkBack.
 ### Security
 
 The helper runs as `shell`, the user `adb` commands run as. It can read the screen, tap and type: the same that
-`adb shell uiautomator` and `adb shell input` already can, but it stays running. It is not root.
+`adb shell uiautomator` and `adb shell input` already can, but it stays running. It is not root. The only files of the
+shared storage it deletes are the [temporary ones](#temporary-files).
 
 - The socket on the phone accepts only the `shell` and root users. Other connections are closed unanswered.
 - The computer reaches it on `127.0.0.1`, at [the phone's port](#ports), through `adb forward`.

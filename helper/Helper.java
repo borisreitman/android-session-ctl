@@ -13,6 +13,7 @@
 //   helper: {"ok": true, ...} or {"ok": false, "code": ..., "error": ...}
 // Operations: ping, dump, changed, tap, set-text, stop.
 // When nothing has been asked for a while, it stops the screen recording, and later leaves.
+// When it starts and before it leaves, it removes the temporary files that plugins put on the phone.
 //
 // UI Automation is reached through Android's internal classes, by reflection, as `uiautomator` itself does.
 package com.androidsessionctl;
@@ -61,18 +62,22 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class Helper {
     /** Raise this with every change here; the CLI reads it from this line and warns when the phone's is older. */
-    static final int VERSION = 3;
+    static final int VERSION = 4;
 
     /** The computer's public key, put here when the helper is built for it (android_session_ctl/helper.py). */
     static final String CLI_KEY = "";
 
     static final String SOCKET = "android-session-ctl-helper";
     static final String DIR = "/data/local/tmp/android-session-ctl";
+    /** Where plugins' pictures go, under shared storage: temporary files all (android_session_ctl/driver.py). */
+    static final String PICTURES = "Pictures/android-session-ctl";
+    private static final String STORAGE = "/storage/emulated/0";
     private static final int ROOT_UID = 0;
     private static final int SHELL_UID = 2000;
     private static final int MAX_REQUEST = 1024 * 1024;
@@ -101,6 +106,8 @@ public final class Helper {
     // For what is done when idle. Guarded by `events`.
     private int busy;
     private long lastUse = SystemClock.uptimeMillis();
+
+    private volatile boolean leaving;
 
     /** A request that was understood and refused. Nothing was done. */
     private static final class Refused extends Exception {
@@ -146,6 +153,7 @@ public final class Helper {
 
         Helper helper = new Helper(automation, own.getPrivate(), cli);
         automation.setOnAccessibilityEventListener(event -> helper.noteEvent());
+        removeTemporaryFiles(); // before the key is out, so before any command goes on to add a file
         writePrivate(DIR + "/helper.pub", Base64.getEncoder().encodeToString(own.getPublic().getEncoded()));
         helper.watchForIdleness(idleMinutes * 60_000);
         System.out.println("helper " + VERSION + " ready, pid " + Process.myPid());
@@ -202,6 +210,8 @@ public final class Helper {
             // Anyone may try this name. Only adb (shell) and root are let in, and only the computer's signature obeyed.
             int peer = socket.getPeerCredentials().getUid();
             if (peer != SHELL_UID && peer != ROOT_UID) return;
+            // Unanswered, so that no command goes on to add a file that is about to be removed.
+            if (leaving) return;
             socket.setSoTimeout(5000);
             String theirs = new JSONObject(readLine(socket.getInputStream())).getString("nonce");
             String mine = randomHex(16);
@@ -512,6 +522,32 @@ public final class Helper {
         return name.substring(name.lastIndexOf('.') + 1);
     }
 
+    // ---- temporary files -------------------------------------------------------
+
+    /** Remove what plugins left in shared storage, from the gallery too. Never throws: the helper works without it. */
+    private static synchronized void removeTemporaryFiles() {
+        File folder = new File(STORAGE, PICTURES);
+        if (!folder.exists()) return;
+        try {
+            // The gallery deletes the files it lists. Its entries would stay for a while if only the files went.
+            java.lang.Process gallery = new ProcessBuilder("content", "delete", "--uri", "content://media/external/file",
+                    "--where", "relative_path LIKE '" + PICTURES + "/%'").inheritIO().start();
+            if (!gallery.waitFor(5, TimeUnit.SECONDS)) gallery.destroyForcibly();
+        } catch (Exception e) {
+            System.err.println("removing pictures from the gallery failed: " + e);
+        }
+        delete(folder); // what the gallery did not list, and the folders
+        System.out.println((folder.exists() ? "could not remove " : "removed ") + folder);
+    }
+
+    private static void delete(File file) {
+        File[] inside = Files.isSymbolicLink(file.toPath()) ? null : file.listFiles(); // a link goes, not its target
+        if (inside != null) {
+            for (File each : inside) delete(each);
+        }
+        file.delete();
+    }
+
     // ---- leaving ---------------------------------------------------------------
 
     private void use(int change) {
@@ -592,6 +628,8 @@ public final class Helper {
     }
 
     private void exit() {
+        leaving = true;
+        removeTemporaryFiles();
         // Leave even if disconnecting hangs; Android releases the connection when the process goes.
         new Thread(() -> {
             SystemClock.sleep(2000);

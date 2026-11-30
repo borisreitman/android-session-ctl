@@ -1,6 +1,7 @@
 """The `asc` object every plugin gets: the driver, bound to the plugin's app.
 
-Actions (click, type, press, scroll, hide_keyboard) are refused when another app is on screen.
+Actions (click, type, press, scroll, hide_keyboard) are refused when another app is on screen. `pick_picture` is made
+for the system photo picker, and acts there.
 To act on a system prompt, say so in that one call:
 
     asc.click({"id": "permission_allow_foreground_only_button"}, allow=asc.permission_prompts)
@@ -9,6 +10,7 @@ Durations are in seconds.
 """
 
 import time
+from pathlib import Path
 
 from .ui import show_target
 
@@ -37,6 +39,10 @@ class AppSession:
 
     def screenshot(self, path=None):
         return self.driver.screenshot(path)
+
+    def pixels(self):
+        """The colors on screen: `width`, `height` and `rgb(x, y)`."""
+        return self.driver.pixels()
 
     # acting, on this app only unless a call passes `allow`: a package or a list of them
     @property
@@ -86,6 +92,17 @@ class AppSession:
 
     def restart(self):
         return self.driver.restart(self.package)
+
+    # the phone's gallery: only a folder named after this app is written to or deleted
+    def add_picture(self, file, ahead=0):
+        return self.driver.add_picture(file, f"{self.package}/{Path(file).name}", ahead)
+
+    def remove_pictures(self):
+        return self.driver.remove_pictures(self.package)
+
+    def pick_picture(self, date, timeout=20):
+        """Pick the picture of this date in the system photo picker, which the app has just opened."""
+        return self.driver.pick_picture(date, self.package, timeout)
 
     # its insides (private files need a debuggable build)
     def log_mark(self):

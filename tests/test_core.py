@@ -4,8 +4,11 @@ import contextlib
 import io
 import json
 import os
+import shlex
+import struct
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -14,9 +17,11 @@ from android_session_ctl.asc import AppSession
 from android_session_ctl.cli import main, parse_global, parse_options
 from android_session_ctl.devices import Devices
 from android_session_ctl.driver import (
-    Driver, check_package, guard_matches, input_text_chunks, key_code, parse_keyboard, parse_prefs,
+    _PICTURES, Driver, check_package, guard_matches, input_text_chunks, key_code, parse_keyboard, parse_prefs,
+    parse_screencap, picker_label,
 )  # fmt: skip
 from android_session_ctl.fragments import parse_activities, summarize
+from android_session_ctl.helper import SOURCE
 from android_session_ctl.plugins import Plugins, add_plugin_dir, set_plugin_package
 from android_session_ctl.ui import REDACTED, Snapshot, describe_element, signature
 
@@ -83,6 +88,9 @@ class FakeHelper:
 
     def dump(self, **options):
         return {"xml": self.device.xml, "id": "1", "seq": 1}
+
+    def require(self):
+        pass
 
     def tap(self, dump, point):
         self.device.sent.append(f"tap {point[0]} {point[1]}")
@@ -549,6 +557,196 @@ class Parsers(unittest.TestCase):
             run("sleep", ["5"], timeout=0.1)
 
 
+class GalleryPhone(FakeDevice):
+    """Keeps what is pushed to it and every shell command; its clock is fixed."""
+
+    def __init__(self, listed="Row: 0 is_pending=0", folder=False):
+        super().__init__()
+        self.listed = listed
+        self.folder = folder  # whether a path asked about is one
+        self.commands = []
+        self.pushed = []
+
+    def adb(self, args, **options):
+        _, local, remote = args
+        self.pushed.append((remote, Path(local).read_bytes(), int(os.stat(local).st_mtime)))
+        return ""
+
+    def shell(self, command, **options):
+        self.commands.append(command)
+        if command == "date +%s":
+            return "1000000\n"
+        if command.startswith("date -r "):
+            return "2026-11-29T19:25:44\n"
+        if command.startswith("[ -d "):
+            return "yes\n" if self.folder else ""
+        return self.listed if command.startswith("content query") else ""
+
+
+class Pictures(unittest.TestCase):
+    def phone(self, **options):
+        device = GalleryPhone(**options)
+        driver = Driver(device, FakeHelper(device), cache_dir=temp(self, "cache"))
+        return AppSession(driver, "com.example.my_app"), device
+
+    def picture(self, name="a.png"):
+        file = Path(temp(self, "picture")) / name
+        file.write_bytes(b"picture")
+        os.utime(file, (5, 5))
+        return file
+
+    def test_a_plugins_picture_goes_to_its_apps_folder_dated_by_the_phone(self):
+        asc, device = self.phone()
+        file = self.picture()
+        added = asc.add_picture(file, ahead=60)
+        path = "/storage/emulated/0/Pictures/android-session-ctl/com.example.my_app/a.png"
+        self.assertEqual(added["path"], path)
+        self.assertEqual(added["date"].isoformat(), "2026-11-29T19:25:44")
+        self.assertEqual(device.pushed, [(path, b"picture", 1000060)])
+        self.assertEqual(int(file.stat().st_mtime), 5, "the caller's file keeps its date")
+        self.assertIn(f"content call --uri content://media --method scan_file --arg {path}", device.commands)
+
+    def test_any_path_inside_the_pictures_folder_whatever_the_file_is_called(self):
+        asc, device = self.phone()
+        for subpath in ("b.png", "one/two/b.png"):
+            path = f"/storage/emulated/0/Pictures/android-session-ctl/{subpath}"
+            self.assertEqual(asc.driver.add_picture(self.picture("my photo.png"), subpath)["path"], path)
+            self.assertEqual(device.pushed[-1][0], path)
+        self.assertIn("mkdir -p /storage/emulated/0/Pictures/android-session-ctl/one/two", device.commands)
+
+    def test_the_helper_is_there_before_the_picture(self):
+        asc, device = self.phone()
+        before = []
+        asc.driver.helper.require = lambda: before.append(len(device.commands) + len(device.pushed))
+        asc.add_picture(self.picture())
+        self.assertEqual(before, [0], "a helper started later would remove the picture")
+
+    def test_the_helper_removes_the_folder_pictures_are_added_to(self):
+        self.assertIn(f'String PICTURES = "{_PICTURES}";', SOURCE.read_text(encoding="utf-8"))
+
+    def test_refusals(self):
+        asc, device = self.phone()
+        bad = ("", "a b.png", "it's.png", ".hidden.png", "..", "../x.png", "a/../x.png", "/x.png", "a//x.png", "a/")
+        for subpath in bad:
+            with self.assertRaisesRegex(CtlError, "Bad picture path"):
+                asc.driver.add_picture(self.picture(), subpath)
+            with self.assertRaisesRegex(CtlError, "Bad picture path"):
+                asc.driver.remove_pictures(subpath)
+        with self.assertRaisesRegex(CtlError, "Bad picture path"):
+            asc.add_picture(self.picture("my photo.png"))
+        with self.assertRaisesRegex(CtlError, "No such file"):
+            asc.add_picture("/nowhere/a.png")
+        self.assertEqual(device.commands + device.pushed, [], "nothing reached the phone")
+        asc, _ = self.phone(listed="No result found.")
+        with self.assertRaisesRegex(CtlError, "does not list it"):
+            asc.add_picture(self.picture())
+        asc, device = self.phone(folder=True)
+        with self.assertRaisesRegex(CtlError, "is a folder"):
+            asc.driver.add_picture(self.picture(), "a")
+        self.assertEqual(device.pushed, [])
+
+    def test_removal_is_of_that_path_only(self):
+        asc, device = self.phone()
+        asc.remove_pictures()
+        deleted, cleared = device.commands
+        folder = "/storage/emulated/0/Pictures/android-session-ctl"
+        app = f"{folder}/com.example.my_app"
+        # The whole path, not a pattern: "_" in an application id must not match other folders.
+        self.assertEqual(
+            shlex.split(deleted)[-1], f"_data='{app}' OR substr(_data,1,{len(app) + 1})='{app}/'"
+        )
+        self.assertEqual(cleared, f"rm -rf {app}; rmdir {folder} 2>/dev/null || true")
+
+        device.commands.clear()
+        asc.driver.remove_pictures("one/two/b.png")
+        self.assertEqual(
+            device.commands[-1],
+            f"rm -rf {folder}/one/two/b.png; rmdir {folder}/one/two {folder}/one {folder} 2>/dev/null || true",
+        )
+
+
+class PickerPhone:
+    """The app com.example.app has opened a photo picker that shows these tiles, each by its label."""
+
+    def __init__(self, case, labels, done=False, owner="com.google.android.photopicker"):
+        self.driver, self.sent = make_driver(case)
+        self.front = "com.google.android.photopicker"
+        self.done = done  # whether the picker waits for its button
+        tiles = "".join(
+            node(package=owner, **{"content-desc": label}, bounds=f"[{n * 100},0][{n * 100 + 100},100]")
+            for n, label in enumerate(labels)
+        )
+        button = node(package=self.front, text="Done", clickable="true", bounds="[0,500][100,600]")
+        self.screens = [f"<hierarchy>{tiles}</hierarchy>", f"<hierarchy>{tiles}{button}</hierarchy>"]
+        self.driver.device.xml = self.screens[0]
+        self.driver.device.shell = self.shell
+        self.driver.helper.tap = self.tap
+
+    def shell(self, command, **options):
+        if "mCurrentFocus" in command:
+            return f"  mCurrentFocus=Window{{1a u0 {self.front}/.Main}}"
+        if command.startswith("input "):
+            self.sent.append(command)
+        return ""
+
+    def tap(self, dump, point):
+        self.sent.append(f"tap {point[0]} {point[1]}")
+        if self.done and point[1] < 500:
+            self.driver.device.xml = self.screens[1]
+        else:
+            self.front = "com.example.app"
+        return True
+
+
+class PickingPictures(unittest.TestCase):
+    DATE = datetime(2026, 11, 29, 19, 5)
+    LABEL = "Photo taken on Nov 29, 2026 7:05 PM"
+
+    def test_the_label_of_a_date(self):
+        for hour, shown in ((0, "12:05 AM"), (9, "9:05 AM"), (12, "12:05 PM"), (23, "11:05 PM")):
+            self.assertEqual(picker_label(datetime(2026, 3, 3, hour, 5)), f"Photo taken on Mar 3, 2026 {shown}")
+
+    def test_the_picture_of_that_date_is_tapped(self):
+        narrow = self.LABEL.replace(" PM", "\u202fPM")
+        phone = PickerPhone(self, ["Photo taken on Nov 29, 2026 7:04 PM", narrow])
+        asc = AppSession(phone.driver, "com.example.app")
+        self.assertEqual(asc.pick_picture(self.DATE), {"picked": self.LABEL})
+        self.assertEqual(phone.sent, ["tap 150 50"])
+
+    def test_a_picker_that_waits_for_its_button(self):
+        phone = PickerPhone(self, [self.LABEL], done=True)
+        phone.driver.pick_picture(self.DATE, "com.example.app")
+        self.assertEqual(phone.sent, ["tap 50 50", "tap 50 550"])
+
+    def test_nothing_is_picked_unless_exactly_one_picture_has_the_date(self):
+        for labels, error, options in (
+            ([self.LABEL, self.LABEL], "Several pictures", {}),
+            (["Photo taken on Jan 1, 2026 1:00 AM"], "Timed out", {}),
+            ([self.LABEL], "Timed out", {"owner": "com.other.app"}),
+        ):
+            phone = PickerPhone(self, labels, **options)
+            with self.assertRaisesRegex(CtlError, error):
+                phone.driver.pick_picture(self.DATE, "com.example.app", timeout=0.1)
+            self.assertEqual(phone.sent, ["input keyevent KEYCODE_BACK"], "the picker is closed, with nothing tapped")
+
+
+class Screencap(unittest.TestCase):
+    def test_both_header_lengths(self):
+        data = bytes([1, 2, 3, 255, 4, 5, 6, 255])
+        for extra in (b"", bytes(4)):  # without and with a color space
+            pixels = parse_screencap(struct.pack("<III", 2, 1, 1) + extra + data)
+            self.assertEqual((pixels.width, pixels.height), (2, 1))
+            self.assertEqual(pixels.rgb(1, 0), (4, 5, 6))
+        for point in ((2, 0), (0, 1), (-1, 0)):
+            with self.assertRaisesRegex(CtlError, "No pixel"):
+                pixels.rgb(*point)
+
+    def test_output_it_cannot_read(self):
+        for raw in (b"", b"short", struct.pack("<III", 2, 1, 1) + bytes(3), struct.pack("<III", 2, 1, 4) + bytes(8)):
+            with self.assertRaisesRegex(CtlError, "no pixels"):
+                parse_screencap(raw)
+
+
 class PluginLoading(unittest.TestCase):
     def setUp(self):
         self.dir = temp(self, "plugins")
@@ -730,6 +928,30 @@ class CommandLine(unittest.TestCase):
         self.assertIn("adb not found", json.loads(output)["error"])
         code, output = self.command("--app", "a.b", "status")
         self.assertIn("--app applies to plugin commands", json.loads(output)["error"])
+
+    def test_picture_commands_say_how_they_are_used(self):
+        for args in (["add-picture"], ["add-picture", "a.b"], ["add-picture", "a.b", "x.png", "y.png"]):
+            self.assertIn("usage: add-picture", json.loads(self.command(*args)[1])["error"])
+        for args in (["remove-pictures"], ["remove-pictures", "a.b", "c.d"]):  # one path at a time
+            self.assertIn("usage: remove-pictures", json.loads(self.command(*args)[1])["error"])
+        error = json.loads(self.command("add-picture", "a.b", "x.png", "--ahead", "soon")[1])["error"]
+        self.assertIn("--ahead takes a non-negative number", error)
+
+    def test_picture_commands_reach_the_driver(self):
+        added = {"path": "/p/x.png", "date": datetime(2026, 11, 29, 19, 25, 44)}
+        with (
+            mock.patch("android_session_ctl.cli.connect"),
+            mock.patch("android_session_ctl.cli.Devices"),
+            mock.patch("android_session_ctl.cli.Helper"),
+            mock.patch("android_session_ctl.cli.Journal.watch"),
+            mock.patch.object(Driver, "add_picture", return_value=added) as add,
+            mock.patch.object(Driver, "remove_pictures", return_value={"removed": "/p"}) as remove,
+        ):
+            code, output = self.command("add-picture", "x.png", "a/b.png", "--ahead", "60")
+            self.assertEqual((code, json.loads(output)), (0, {"path": "/p/x.png", "date": "2026-11-29T19:25:44"}))
+            add.assert_called_once_with("x.png", "a/b.png", ahead=60)
+            self.assertEqual(self.command("remove-pictures", "a.b")[0], 0)
+            remove.assert_called_once_with("a.b")
 
     def test_the_sample_plugin_gives_help_without_a_phone(self):
         code, output = self.command("--plugin-dir", str(SAMPLE), "plugin.sample")

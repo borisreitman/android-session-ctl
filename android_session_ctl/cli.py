@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime
 
 from .adb import CtlError, Device, connect, find_adb, list_devices
 from .devices import Devices
@@ -59,6 +60,11 @@ USAGE = """Drive an app on a connected Android phone or emulator, from the shell
   android-session-ctl app <package>               installed version, debuggable, process id
   android-session-ctl launch | stop | restart <package>
   android-session-ctl install <apk>               replaces the app and keeps its data
+  android-session-ctl add-picture <file> <subpath> [--ahead <seconds>]
+  android-session-ctl remove-pictures <subpath>
+        put <file>, a picture on this computer, into the phone's gallery, as <subpath> (folders and file name)
+        inside Pictures/android-session-ctl, or delete one there, or a folder of them. They are temporary: the helper
+        removes them when it starts and when it exits.
   android-session-ctl helper status | install | upgrade [--force] | start [--idle <minutes>] | stop
         a program that stays on the phone and looks at the screen, taps and sets text. Required: run
         `helper install` once for each phone. Commands start it if it is down (it exits after 10 idle
@@ -95,6 +101,8 @@ Output is JSON on stdout; errors are {"error": ...} with a non-zero exit status.
 def _encode(value):
     if isinstance(value, Element):
         return describe_element(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
     raise TypeError(f"{type(value).__name__} cannot be printed as JSON")
 
 
@@ -457,6 +465,17 @@ def _run(argv, journal):
     if command == "install":
         apk = _required(_first(args), "install <apk>")
         return show(driver().install(apk))
+    if command == "add-picture":
+        usage = "add-picture <file> <subpath> [--ahead <seconds>]"
+        options, positional = parse_options(args, {"--ahead": "value"}, command)
+        if len(positional) != 2:
+            raise CtlError(f"usage: {usage}")
+        ahead = _number(options.get("ahead"), "ahead", 0)
+        return show(driver().add_picture(*positional, ahead=ahead))
+    if command == "remove-pictures":
+        if len(args) != 1:
+            raise CtlError("usage: remove-pictures <subpath>")
+        return show(driver().remove_pictures(args[0]))
     raise CtlError(f"Unknown command: {command} (see: android-session-ctl help)")
 
 
