@@ -12,11 +12,10 @@ plugin offers "greet Ada" or "open settings".
 
 ## License
 
-This project is **[GNU GPL v3](LICENSE) or later**.
+[MIT](LICENSE).
 
-It can read whatever is on your phone's screen, tap and type. The GPL keeps distributed changes open, so you can always
-inspect the code that drives your phone. The resident helper is built on your computer from its source,
-[`helper/Helper.java`](helper/Helper.java).
+It can read whatever is on your phone's screen, tap and type. You can inspect the code that drives your phone: the
+[resident helper](#resident-helper) is built on your computer from its source, [`helper/Helper.java`](helper/Helper.java).
 
 ## Requirements
 

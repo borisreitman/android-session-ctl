@@ -7,7 +7,7 @@ name = "android-session-ctl"
 version = "0.1.0"
 description = "Drive an app on a connected Android phone from the shell, with per-app plugins"
 requires-python = ">=3.10"
-license = "GPL-3.0-or-later"
+license = "MIT"
 # Ed25519, for the resident helper. The standard library has none.
 dependencies = ["cryptography>=42"]
 
